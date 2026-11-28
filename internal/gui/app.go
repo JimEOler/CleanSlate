@@ -131,6 +131,8 @@ type App struct {
 	heldLease       *volumecontrol.VolumeLease
 	preFlightDrive  *discovery.DriveInfo
 	preFlightMethod wipeengine.WipeMethod
+	preFlightGen    uint64
+	shuttingDown    bool
 	wipeRunning     bool
 	activeMethod    wipeengine.WipeMethod
 	wipeCancel      context.CancelFunc
@@ -193,6 +195,8 @@ func (a *App) BeforeClose(_ context.Context) bool {
 // Shutdown cancels any active wipe context and immediately releases any held VolumeLease.
 func (a *App) Shutdown(_ context.Context) {
 	a.mu.Lock()
+	a.shuttingDown = true
+	a.preFlightGen++
 	cancel := a.wipeCancel
 	lease := a.heldLease
 	a.heldLease = nil
@@ -226,26 +230,38 @@ func (a *App) GetStartupState() StartupState {
 
 // RelaunchElevated launches a new elevated Clean Slate instance via UAC and quits this instance.
 func (a *App) RelaunchElevated() error {
-	if !a.CanClose() {
+	a.mu.Lock()
+	if a.shuttingDown {
+		a.mu.Unlock()
+		return errors.New("application is shutting down")
+	}
+	if a.wipeRunning {
+		a.mu.Unlock()
 		return errors.New("cannot restart elevated while a wipe is in progress")
 	}
+	a.mu.Unlock()
+
 	if a.deps.Platform == nil {
 		return errors.New("platform service is not configured")
 	}
 	if err := a.deps.Platform.RelaunchElevated(); err != nil {
 		return err
 	}
-	_ = a.releaseHeldLease()
+	if _, err := a.releaseHeldLeaseIfIdle(); err != nil {
+		return err
+	}
 	a.runtime().Quit()
 	return nil
 }
 
 // Quit releases any held pre-flight lease and exits the application when closing is allowed.
 func (a *App) Quit() {
-	if !a.CanClose() {
+	if a == nil {
 		return
 	}
-	_ = a.releaseHeldLease()
+	if _, err := a.releaseHeldLeaseIfIdle(); err != nil {
+		return
+	}
 	a.runtime().Quit()
 }
 
@@ -265,15 +281,8 @@ func (a *App) ScanDrives() (ScanResult, error) {
 		return ScanResult{}, err
 	}
 
-	a.mu.Lock()
-	if a.wipeRunning {
-		a.mu.Unlock()
-		return ScanResult{}, errors.New("cannot scan drives while a wipe is in progress")
-	}
-	a.mu.Unlock()
-
-	if err := a.releaseHeldLease(); err != nil {
-		return ScanResult{}, fmt.Errorf("release held volume lease: %w", err)
+	if _, err := a.releaseHeldLeaseIfIdle(); err != nil {
+		return ScanResult{}, err
 	}
 
 	res, err := a.scanAndEvaluate(a.baseContext())
@@ -290,15 +299,9 @@ func (a *App) RunSafetyChecks(diskNumber uint32, method wipeengine.WipeMethod) (
 		return PreFlightResponse{}, err
 	}
 
-	a.mu.Lock()
-	if a.wipeRunning {
-		a.mu.Unlock()
-		return PreFlightResponse{}, errors.New("cannot run safety checks while a wipe is in progress")
-	}
-	a.mu.Unlock()
-
-	if err := a.releaseHeldLease(); err != nil {
-		return PreFlightResponse{}, fmt.Errorf("release prior volume lease: %w", err)
+	myGen, err := a.releaseHeldLeaseIfIdle()
+	if err != nil {
+		return PreFlightResponse{}, err
 	}
 
 	auth := a.authorizer()
@@ -357,18 +360,27 @@ func (a *App) RunSafetyChecks(diskNumber uint32, method wipeengine.WipeMethod) (
 	}
 
 	a.mu.Lock()
-	if a.wipeRunning {
+	if a.wipeRunning || a.shuttingDown || a.preFlightGen != myGen {
+		wipeActive := a.wipeRunning
 		a.mu.Unlock()
 		if res.Lease != nil {
 			_ = res.Lease.Release()
 		}
-		return PreFlightResponse{}, errors.New("a wipe operation started concurrently")
+		if wipeActive {
+			return PreFlightResponse{}, errors.New("a wipe operation started concurrently")
+		}
+		return PreFlightResponse{}, errors.New("pre-flight safety checks were cancelled or superseded")
 	}
+	staleLease := a.heldLease
 	driveCopy := drive
 	a.heldLease = res.Lease
 	a.preFlightDrive = &driveCopy
 	a.preFlightMethod = method
 	a.mu.Unlock()
+
+	if staleLease != nil && staleLease != res.Lease {
+		_ = staleLease.Release()
+	}
 
 	return PreFlightResponse{
 		Passed: true,
@@ -379,13 +391,8 @@ func (a *App) RunSafetyChecks(diskNumber uint32, method wipeengine.WipeMethod) (
 
 // CancelPreFlight immediately releases any VolumeLease held from RunSafetyChecks.
 func (a *App) CancelPreFlight() error {
-	a.mu.Lock()
-	if a.wipeRunning {
-		a.mu.Unlock()
-		return errors.New("cannot cancel pre-flight while a wipe is in progress")
-	}
-	a.mu.Unlock()
-	return a.releaseHeldLease()
+	_, err := a.releaseHeldLeaseIfIdle()
+	return err
 }
 
 // StartWipe independently re-verifies confirmation, topology protection, volume locks,
@@ -397,6 +404,10 @@ func (a *App) StartWipe(req StartWipeRequest) error {
 	}
 
 	a.mu.Lock()
+	if a.shuttingDown {
+		a.mu.Unlock()
+		return errors.New("application is shutting down")
+	}
 	if a.wipeRunning {
 		a.mu.Unlock()
 		return errors.New("a wipe operation is already in progress")
@@ -415,20 +426,36 @@ func (a *App) StartWipe(req StartWipeRequest) error {
 		a.mu.Unlock()
 		return errors.New("target authorizer is not configured")
 	}
+	a.preFlightGen++
+	myGen := a.preFlightGen
 	existingLease := a.heldLease
+	a.heldLease = nil
 	a.wipeRunning = true
 	a.activeMethod = req.Method
 	a.mu.Unlock()
 
 	abortStart := func(cause error) error {
+		var toRelease *volumecontrol.VolumeLease
 		a.mu.Lock()
 		a.wipeRunning = false
 		a.activeMethod = ""
 		a.wipeCancel = nil
-		if a.heldLease != nil && a.heldLease.IsReleased() {
-			a.heldLease = nil
+		if existingLease != nil && !existingLease.IsReleased() {
+			if !a.shuttingDown && a.preFlightGen == myGen && a.heldLease == nil {
+				a.heldLease = existingLease
+			} else {
+				a.preFlightDrive = nil
+				a.preFlightMethod = ""
+				toRelease = existingLease
+			}
+		} else {
+			a.preFlightDrive = nil
+			a.preFlightMethod = ""
 		}
 		a.mu.Unlock()
+		if toRelease != nil {
+			_ = toRelease.Release()
+		}
 		return cause
 	}
 
@@ -447,16 +474,21 @@ func (a *App) StartWipe(req StartWipeRequest) error {
 	rawDisk, ok := target.RawHandle.(wipeengine.RawDisk)
 	if !ok || rawDisk == nil {
 		_ = target.Cleanup()
-		a.mu.Lock()
-		a.heldLease = nil
-		a.mu.Unlock()
 		return abortStart(errors.New("authorized target handle does not implement wipeengine.RawDisk"))
 	}
 
-	wipeCtx, cancel := context.WithCancel(a.baseContext())
-
 	a.mu.Lock()
-	a.heldLease = nil
+	if a.shuttingDown {
+		a.wipeRunning = false
+		a.activeMethod = ""
+		a.wipeCancel = nil
+		a.preFlightDrive = nil
+		a.preFlightMethod = ""
+		a.mu.Unlock()
+		_ = target.Cleanup()
+		return errors.New("application is shutting down; wipe aborted before start")
+	}
+	wipeCtx, cancel := context.WithCancel(a.baseContextLocked())
 	a.preFlightDrive = nil
 	a.preFlightMethod = ""
 	a.wipeCancel = cancel
@@ -644,6 +676,14 @@ func (a *App) scanAndEvaluate(ctx context.Context) (ScanResult, error) {
 	copy(stored, evaluated)
 
 	a.mu.Lock()
+	if a.shuttingDown {
+		a.mu.Unlock()
+		return ScanResult{}, errors.New("application is shutting down")
+	}
+	if a.wipeRunning {
+		a.mu.Unlock()
+		return ScanResult{}, errors.New("cannot scan drives while a wipe is in progress")
+	}
 	a.hasScanned = true
 	a.lastDrives = stored
 	a.mu.Unlock()
@@ -693,8 +733,18 @@ func (a *App) lookupSelectedDriveLocked(diskNumber uint32) (discovery.DriveInfo,
 	return discovery.DriveInfo{}, false
 }
 
-func (a *App) releaseHeldLease() error {
+func (a *App) releaseHeldLeaseIfIdle() (uint64, error) {
 	a.mu.Lock()
+	if a.shuttingDown {
+		a.mu.Unlock()
+		return 0, errors.New("application is shutting down")
+	}
+	if a.wipeRunning {
+		a.mu.Unlock()
+		return 0, errors.New("cannot perform operation while a wipe is in progress")
+	}
+	a.preFlightGen++
+	gen := a.preFlightGen
 	lease := a.heldLease
 	a.heldLease = nil
 	a.preFlightDrive = nil
@@ -702,9 +752,11 @@ func (a *App) releaseHeldLease() error {
 	a.mu.Unlock()
 
 	if lease != nil {
-		return lease.Release()
+		if err := lease.Release(); err != nil {
+			return gen, err
+		}
 	}
-	return nil
+	return gen, nil
 }
 
 func (a *App) authorizer() *targetguard.Authorizer {
@@ -713,10 +765,13 @@ func (a *App) authorizer() *targetguard.Authorizer {
 
 func (a *App) baseContext() context.Context {
 	a.mu.Lock()
-	ctx := a.ctx
-	a.mu.Unlock()
-	if ctx != nil {
-		return ctx
+	defer a.mu.Unlock()
+	return a.baseContextLocked()
+}
+
+func (a *App) baseContextLocked() context.Context {
+	if a.ctx != nil {
+		return a.ctx
 	}
 	return context.Background()
 }

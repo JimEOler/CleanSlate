@@ -45,9 +45,11 @@ type fakeDiskProber struct {
 	mu         sync.Mutex
 	drives     []discovery.DriveInfo
 	enumErr    error
+	enumHook   func(call int)
 	enumCalls  int
 	probes     map[string]discovery.RawDiskProbe
 	probeErr   error
+	probeHook  func(call int)
 	probeCalls int
 }
 
@@ -56,8 +58,15 @@ func (f *fakeDiskProber) Enumerate(ctx context.Context) ([]discovery.DriveInfo, 
 		return nil, err
 	}
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.enumCalls++
+	call := f.enumCalls
+	hook := f.enumHook
+	f.mu.Unlock()
+	if hook != nil {
+		hook(call)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.enumErr != nil {
 		return nil, f.enumErr
 	}
@@ -71,8 +80,15 @@ func (f *fakeDiskProber) ProbeDevicePath(ctx context.Context, devicePath string)
 		return discovery.RawDiskProbe{}, err
 	}
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.probeCalls++
+	call := f.probeCalls
+	hook := f.probeHook
+	f.mu.Unlock()
+	if hook != nil {
+		hook(call)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.probeErr != nil {
 		return discovery.RawDiskProbe{}, f.probeErr
 	}
@@ -267,11 +283,12 @@ func (d *fakeRawDisk) IsClosed() bool {
 }
 
 type fakeHandleOpener struct {
-	mu      sync.Mutex
-	disk    wipeengine.RawDisk
-	err     error
-	calls   int
-	lastDev string
+	mu       sync.Mutex
+	disk     wipeengine.RawDisk
+	err      error
+	calls    int
+	lastDev  string
+	openHook func(call int)
 }
 
 func (o *fakeHandleOpener) OpenAndVerify(ctx context.Context, devicePath string, expected discovery.StableIdentity) (io.Closer, error) {
@@ -279,9 +296,16 @@ func (o *fakeHandleOpener) OpenAndVerify(ctx context.Context, devicePath string,
 		return nil, err
 	}
 	o.mu.Lock()
-	defer o.mu.Unlock()
 	o.calls++
+	call := o.calls
 	o.lastDev = devicePath
+	hook := o.openHook
+	o.mu.Unlock()
+	if hook != nil {
+		hook(call)
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	if o.err != nil {
 		return nil, o.err
 	}
@@ -1177,5 +1201,312 @@ func TestApp_StartWipeCleansUpInvalidRawHandleAndPanicRecovery(t *testing.T) {
 	}
 	if !appPanic.CanClose() {
 		t.Fatalf("expected CanClose()==true after panic recovery")
+	}
+}
+
+func TestApp_CancelPreFlightRacesWithStartWipeDuringAuthorizeAndOpen(t *testing.T) {
+	hdd := sampleHDDDrive()
+	raw := newFakeRawDisk(4096, 512)
+	app, plat, _, volAPI, opener, rt := newTestFixture(hdd, raw)
+
+	if _, err := app.ScanDrives(); err != nil {
+		t.Fatalf("ScanDrives failed: %v", err)
+	}
+	pre, err := app.RunSafetyChecks(hdd.DiskNumber, wipeengine.MethodLevel1)
+	if err != nil || !pre.Passed {
+		t.Fatalf("RunSafetyChecks failed: err=%v pre=%+v", err, pre)
+	}
+	handles := volAPI.Handles()
+	if len(handles) != 1 || handles[0].IsClosed() {
+		t.Fatalf("expected 1 open held lease before StartWipe, got %+v", handles)
+	}
+
+	enteredOpen := make(chan struct{})
+	proceedOpen := make(chan struct{})
+	opener.openHook = func(_ int) {
+		close(enteredOpen)
+		<-proceedOpen
+	}
+
+	startErrCh := make(chan error, 1)
+	go func() {
+		startErrCh <- app.StartWipe(StartWipeRequest{
+			DiskNumber:              hdd.DiskNumber,
+			Method:                  wipeengine.MethodLevel1,
+			ConfirmModel:            hdd.Identity.Model,
+			ConfirmCapacityBytes:    hdd.Identity.CapacityBytes,
+			ConfirmSerialOrUniqueID: hdd.Identity.Serial,
+			Confirmed:               true,
+		})
+	}()
+
+	select {
+	case <-enteredOpen:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for StartWipe to enter OpenAndVerify")
+	}
+
+	if app.CanClose() {
+		t.Fatalf("expected CanClose()==false during AuthorizeAndOpen")
+	}
+	if err := app.CancelPreFlight(); err == nil {
+		t.Fatalf("expected CancelPreFlight to fail while StartWipe holds wipe slot")
+	}
+	if _, err := app.ScanDrives(); err == nil {
+		t.Fatalf("expected ScanDrives to fail while StartWipe holds wipe slot")
+	}
+	if _, err := app.RunSafetyChecks(hdd.DiskNumber, wipeengine.MethodLevel1); err == nil {
+		t.Fatalf("expected RunSafetyChecks to fail while StartWipe holds wipe slot")
+	}
+	if err := app.RelaunchElevated(); err == nil || plat.relaunchCnt != 0 {
+		t.Fatalf("expected RelaunchElevated to fail without relaunching (err=%v cnt=%d)", err, plat.relaunchCnt)
+	}
+	app.Quit()
+	if rt.quitCalls != 0 {
+		t.Fatalf("expected Quit to abort while StartWipe holds wipe slot, got quitCalls=%d", rt.quitCalls)
+	}
+	if handles[0].IsClosed() {
+		t.Fatalf("held VolumeLease was released underneath active StartWipe")
+	}
+
+	close(proceedOpen)
+	select {
+	case err := <-startErrCh:
+		if err != nil {
+			t.Fatalf("expected StartWipe to succeed, got %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for StartWipe return")
+	}
+
+	var payload WipeCompletePayload
+	select {
+	case payload = <-rt.completeCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for wipe:complete")
+	}
+	if payload.Result.Outcome != wipeengine.OutcomeCompleted {
+		t.Fatalf("expected OutcomeCompleted, got %+v", payload.Result)
+	}
+	if !raw.IsClosed() || !handles[0].IsClosed() {
+		t.Fatalf("expected raw handle and volume lease closed after wipe completion (raw=%v lease=%v)", raw.IsClosed(), handles[0].IsClosed())
+	}
+}
+
+func TestApp_ConcurrentPreFlightAndCancelNeverLeaksVolumeLeases(t *testing.T) {
+	t.Run("cancel_pre_flight_supersedes_in_flight_run", func(t *testing.T) {
+		hdd := sampleHDDDrive()
+		raw := newFakeRawDisk(4096, 512)
+		app, _, prober, volAPI, _, _ := newTestFixture(hdd, raw)
+
+		if _, err := app.ScanDrives(); err != nil {
+			t.Fatalf("ScanDrives failed: %v", err)
+		}
+
+		enteredProbe := make(chan struct{})
+		proceedProbe := make(chan struct{})
+		prober.probeHook = func(call int) {
+			if call == 1 {
+				close(enteredProbe)
+				<-proceedProbe
+			}
+		}
+
+		type preResult struct {
+			resp PreFlightResponse
+			err  error
+		}
+		resCh := make(chan preResult, 1)
+		go func() {
+			resp, err := app.RunSafetyChecks(hdd.DiskNumber, wipeengine.MethodLevel1)
+			resCh <- preResult{resp: resp, err: err}
+		}()
+
+		select {
+		case <-enteredProbe:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for RunSafetyChecks ProbeDevicePath")
+		}
+
+		if err := app.CancelPreFlight(); err != nil {
+			t.Fatalf("CancelPreFlight failed: %v", err)
+		}
+		close(proceedProbe)
+
+		var got preResult
+		select {
+		case got = <-resCh:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for superseded RunSafetyChecks")
+		}
+		if got.err == nil {
+			t.Fatalf("expected superseded RunSafetyChecks to return error, got resp=%+v", got.resp)
+		}
+		handles := volAPI.Handles()
+		if len(handles) != 1 {
+			t.Fatalf("expected 1 volume handle created by in-flight RunPreFlight, got %d", len(handles))
+		}
+		if !handles[0].IsClosed() {
+			t.Fatalf("expected superseded RunSafetyChecks lease to be released immediately without leaking")
+		}
+	})
+
+	t.Run("concurrent_run_safety_checks_supersedes_earlier_run", func(t *testing.T) {
+		hdd := sampleHDDDrive()
+		raw := newFakeRawDisk(4096, 512)
+		app, _, prober, volAPI, _, _ := newTestFixture(hdd, raw)
+
+		if _, err := app.ScanDrives(); err != nil {
+			t.Fatalf("ScanDrives failed: %v", err)
+		}
+
+		enteredProbe1 := make(chan struct{})
+		proceedProbe1 := make(chan struct{})
+		prober.probeHook = func(call int) {
+			if call == 1 { // First RunSafetyChecks call
+				close(enteredProbe1)
+				<-proceedProbe1
+			}
+		}
+
+		type preResult struct {
+			resp PreFlightResponse
+			err  error
+		}
+		firstCh := make(chan preResult, 1)
+		go func() {
+			resp, err := app.RunSafetyChecks(hdd.DiskNumber, wipeengine.MethodLevel1)
+			firstCh <- preResult{resp: resp, err: err}
+		}()
+
+		select {
+		case <-enteredProbe1:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for first RunSafetyChecks ProbeDevicePath")
+		}
+
+		// Second RunSafetyChecks runs while first is in flight and supersedes it.
+		secondResp, secondErr := app.RunSafetyChecks(hdd.DiskNumber, wipeengine.MethodLevel1)
+		if secondErr != nil || !secondResp.Passed {
+			t.Fatalf("expected winning second RunSafetyChecks to pass, got err=%v resp=%+v", secondErr, secondResp)
+		}
+
+		close(proceedProbe1)
+		var first preResult
+		select {
+		case first = <-firstCh:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for first RunSafetyChecks")
+		}
+		if first.err == nil {
+			t.Fatalf("expected earlier RunSafetyChecks to be rejected as superseded, got resp=%+v", first.resp)
+		}
+
+		handles := volAPI.Handles()
+		if len(handles) != 2 {
+			t.Fatalf("expected 2 volume handles created (winning + superseded), got %d", len(handles))
+		}
+		openCount := 0
+		for _, h := range handles {
+			if !h.IsClosed() {
+				openCount++
+			}
+		}
+		if openCount != 1 {
+			t.Fatalf("expected exactly 1 open volume handle (the winning RunSafetyChecks lease), got %d", openCount)
+		}
+
+		if err := app.CancelPreFlight(); err != nil {
+			t.Fatalf("CancelPreFlight failed: %v", err)
+		}
+		for i, h := range handles {
+			if !h.IsClosed() {
+				t.Fatalf("expected volume handle %d closed after CancelPreFlight", i)
+			}
+		}
+	})
+}
+
+func TestApp_ShutdownRacesWithStartWipeDuringAuthorizeAndOpen(t *testing.T) {
+	hdd := sampleHDDDrive()
+	raw := newFakeRawDisk(4096, 512)
+	app, _, _, volAPI, opener, rt := newTestFixture(hdd, raw)
+
+	var wipeRan bool
+	var wipeRanMu sync.Mutex
+	app.deps.RunOverwrite = func(_ context.Context, _ discovery.DriveInfo, _ wipeengine.RawDisk, _ wipeengine.WipeMethod, _ wipeengine.OverwriteOptions, _ func(wipeengine.WipeProgress)) wipeengine.WipeResult {
+		wipeRanMu.Lock()
+		wipeRan = true
+		wipeRanMu.Unlock()
+		return wipeengine.WipeResult{Outcome: wipeengine.OutcomeCompleted}
+	}
+
+	if _, err := app.ScanDrives(); err != nil {
+		t.Fatalf("ScanDrives failed: %v", err)
+	}
+	pre, err := app.RunSafetyChecks(hdd.DiskNumber, wipeengine.MethodLevel1)
+	if err != nil || !pre.Passed {
+		t.Fatalf("RunSafetyChecks failed: err=%v pre=%+v", err, pre)
+	}
+
+	enteredOpen := make(chan struct{})
+	proceedOpen := make(chan struct{})
+	opener.openHook = func(_ int) {
+		close(enteredOpen)
+		<-proceedOpen
+	}
+
+	startErrCh := make(chan error, 1)
+	go func() {
+		startErrCh <- app.StartWipe(StartWipeRequest{
+			DiskNumber:              hdd.DiskNumber,
+			Method:                  wipeengine.MethodLevel1,
+			ConfirmModel:            hdd.Identity.Model,
+			ConfirmCapacityBytes:    hdd.Identity.CapacityBytes,
+			ConfirmSerialOrUniqueID: hdd.Identity.Serial,
+			Confirmed:               true,
+		})
+	}()
+
+	select {
+	case <-enteredOpen:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for StartWipe to enter OpenAndVerify")
+	}
+
+	app.Shutdown(context.Background())
+	close(proceedOpen)
+
+	var startErr error
+	select {
+	case startErr = <-startErrCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for StartWipe to abort on shutdown")
+	}
+	if startErr == nil || !strings.Contains(strings.ToLower(startErr.Error()), "shutting down") {
+		t.Fatalf("expected shutdown abort error from StartWipe, got %v", startErr)
+	}
+
+	wipeRanMu.Lock()
+	ran := wipeRan
+	wipeRanMu.Unlock()
+	if ran {
+		t.Fatalf("wipe goroutine must NOT spawn when Shutdown raced with AuthorizeAndOpen")
+	}
+	if !raw.IsClosed() {
+		t.Fatalf("expected authorized raw disk handle to be cleaned up on shutdown abort")
+	}
+	for i, h := range volAPI.Handles() {
+		if !h.IsClosed() {
+			t.Fatalf("expected volume lease handle %d to be released on shutdown abort", i)
+		}
+	}
+	if !app.CanClose() {
+		t.Fatalf("expected CanClose()==true after shutdown abort")
+	}
+	select {
+	case ev := <-rt.completeCh:
+		t.Fatalf("expected no wipe:complete event when wipe never started, got %+v", ev)
+	default:
 	}
 }
