@@ -3,8 +3,6 @@
 package wipeengine
 
 import (
-	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -38,7 +36,7 @@ const (
 
 	storagePropertyStandardQuery   uint32 = 0
 	storageDeviceProperty          uint32 = 0
-	storageDeviceIDProperty        uint32 = 1
+	storageDeviceIDProperty        uint32 = 2
 	storageAccessAlignmentProperty uint32 = 6
 
 	storageSanitizeMethodDefault     uint32 = 0
@@ -580,58 +578,7 @@ func queryStorageDeviceDescriptor(handle windows.Handle) (model string, serial s
 }
 
 func queryStorageDeviceIDs(handle windows.Handle) []string {
-	query := storagePropertyQuery{
-		PropertyID: storageDeviceIDProperty,
-		QueryType:  storagePropertyStandardQuery,
-	}
-	buf := make([]byte, 4096)
-	var returned uint32
-	if err := windows.DeviceIoControl(
-		handle,
-		ioctlStorageQueryProperty,
-		(*byte)(unsafe.Pointer(&query)),
-		uint32(unsafe.Sizeof(query)),
-		&buf[0],
-		uint32(len(buf)),
-		&returned,
-		nil,
-	); err != nil || returned < 12 {
-		return nil
-	}
-
-	descSize := binary.LittleEndian.Uint32(buf[4:8])
-	numIDs := binary.LittleEndian.Uint32(buf[8:12])
-	limit := int(returned)
-	if descSize > 0 && int(descSize) < limit {
-		limit = int(descSize)
-	}
-	if limit < 12 || numIDs == 0 {
-		return nil
-	}
-
-	var ids []string
-	off := 12
-	for i := uint32(0); i < numIDs && off+16 <= limit; i++ {
-		codeSet := binary.LittleEndian.Uint32(buf[off : off+4])
-		idSize := int(binary.LittleEndian.Uint16(buf[off+8 : off+10]))
-		nextOff := int(binary.LittleEndian.Uint16(buf[off+10 : off+12]))
-		payloadStart := off + 16
-		payloadEnd := payloadStart + idSize
-		if idSize > 0 && payloadEnd <= limit {
-			raw := buf[payloadStart:payloadEnd]
-			if codeSet == 2 || codeSet == 3 {
-				if s := strings.TrimSpace(strings.TrimRight(string(raw), "\x00")); s != "" {
-					ids = append(ids, s)
-				}
-			}
-			ids = append(ids, strings.ToUpper(hex.EncodeToString(raw)))
-		}
-		if nextOff <= 0 {
-			break
-		}
-		off += nextOff
-	}
-	return ids
+	return discovery.QueryStorageDeviceIDsWithProperty(handle, storageDeviceIDProperty)
 }
 
 func verifyOpenedHandleIdentity(
@@ -662,7 +609,7 @@ func verifyOpenedHandleIdentity(
 		if trimmedOpenedSerial != "" {
 			return fmt.Errorf("opened device %s reported unexpected serial %q", devicePath, trimmedOpenedSerial)
 		}
-		if expUID == "" || !matchesAnyUniqueID(expUID, openedUniqueIDs) {
+		if expUID == "" || !discovery.MatchesAnyUniqueID(expUID, openedUniqueIDs) {
 			return fmt.Errorf("opened device %s did not match expected unique ID %q", devicePath, expUID)
 		}
 	}
@@ -679,31 +626,6 @@ func verifyOpenedHandleIdentity(
 		return fmt.Errorf("opened device %s bus %q does not match expected %q", devicePath, openedBus, expected.Bus)
 	}
 	return nil
-}
-
-func matchesAnyUniqueID(expectedUID string, candidateIDs []string) bool {
-	normExp := normalizeUniqueIDToken(expectedUID)
-	if normExp == "" {
-		return false
-	}
-	for _, id := range candidateIDs {
-		normCand := normalizeUniqueIDToken(id)
-		if normCand == "" {
-			continue
-		}
-		if normCand == normExp || (len(normCand) >= 16 && strings.Contains(normExp, normCand)) || (len(normExp) >= 16 && strings.Contains(normCand, normExp)) {
-			return true
-		}
-	}
-	return false
-}
-
-func normalizeUniqueIDToken(raw string) string {
-	s := strings.ToLower(strings.TrimSpace(raw))
-	s = strings.TrimPrefix(s, "naa.")
-	s = strings.TrimPrefix(s, "eui.")
-	replacer := strings.NewReplacer("-", "", ":", "", " ", "")
-	return replacer.Replace(s)
 }
 
 func readCString(buf []byte, offset uint32, minOffset uint32) string {

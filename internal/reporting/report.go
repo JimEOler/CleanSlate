@@ -328,7 +328,13 @@ func formatProgress(res wipeengine.WipeResult, outcome string) string {
 		return fmt.Sprintf("%.1f%% (device-native sanitize %s)", pct, strings.ToLower(outcome))
 	}
 	if len(res.Passes) > 0 {
-		return fmt.Sprintf("%.1f%% (%d pass(es) recorded)", pct, len(res.Passes))
+		completed := 0
+		for _, p := range res.Passes {
+			if strings.EqualFold(strings.TrimSpace(p.State), "completed") {
+				completed++
+			}
+		}
+		return fmt.Sprintf("%.1f%% (%d of %d passes completed)", pct, completed, len(res.Passes))
 	}
 	return fmt.Sprintf("%.1f%%", pct)
 }

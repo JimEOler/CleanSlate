@@ -393,6 +393,8 @@ a:focus-visible,
 .notice {
   padding: 12px 14px;
   border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  background: var(--stratix-slate-05);
   color: var(--fg-strong);
 }
 

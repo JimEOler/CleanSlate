@@ -1,6 +1,8 @@
 package discovery
 
 import (
+	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"regexp"
 	"strings"
@@ -175,6 +177,9 @@ func BuildDriveInfo(p RawDiskProbe) DriveInfo {
 	if bus == BusSpaces {
 		addBlock("storage spaces", "Storage Spaces virtual/pool disk cannot be directly wiped")
 	}
+	if bus == BusRAID {
+		addBlock("raid array", "RAID array whose underlying physical members cannot be safely resolved")
+	}
 	if p.IsReadOnly {
 		addBlock("read-only", "Drive is marked read-only")
 	}
@@ -249,4 +254,72 @@ func BuildDriveInfo(p RawDiskProbe) DriveInfo {
 		StatusLabel:             statusLabel,
 		BlockReasons:            reasons,
 	}
+}
+
+const storageIDAssocDevice uint32 = 0
+
+// ParseStorageDeviceIDDescriptor parses a Windows STORAGE_DEVICE_ID_DESCRIPTOR
+// (VPD Page 0x83) buffer, keeping only device-associated identifiers (Association == 0).
+func ParseStorageDeviceIDDescriptor(buf []byte) []string {
+	if len(buf) < 12 {
+		return nil
+	}
+	descSize := binary.LittleEndian.Uint32(buf[4:8])
+	numIDs := binary.LittleEndian.Uint32(buf[8:12])
+	limit := len(buf)
+	if descSize > 0 && int(descSize) < limit {
+		limit = int(descSize)
+	}
+	if limit < 12 || numIDs == 0 {
+		return nil
+	}
+
+	var ids []string
+	seen := make(map[string]struct{})
+	addID := func(id string) {
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" {
+			return
+		}
+		if _, exists := seen[trimmed]; exists {
+			return
+		}
+		seen[trimmed] = struct{}{}
+		ids = append(ids, trimmed)
+	}
+
+	off := 12
+	for i := uint32(0); i < numIDs && off+16 <= limit; i++ {
+		codeSet := binary.LittleEndian.Uint32(buf[off : off+4])
+		idSize := int(binary.LittleEndian.Uint16(buf[off+8 : off+10]))
+		nextOff := int(binary.LittleEndian.Uint16(buf[off+10 : off+12]))
+		assoc := binary.LittleEndian.Uint32(buf[off+12 : off+16])
+		payloadStart := off + 16
+		payloadEnd := payloadStart + idSize
+		if assoc == storageIDAssocDevice && idSize > 0 && payloadEnd <= limit {
+			raw := buf[payloadStart:payloadEnd]
+			if !allZeroBytes(raw) {
+				if codeSet == 2 || codeSet == 3 {
+					if s := strings.TrimSpace(strings.TrimRight(string(raw), "\x00")); s != "" {
+						addID(s)
+					}
+				}
+				addID(strings.ToUpper(hex.EncodeToString(raw)))
+			}
+		}
+		if nextOff < 16 {
+			break
+		}
+		off += nextOff
+	}
+	return ids
+}
+
+func allZeroBytes(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
 }

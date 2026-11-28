@@ -393,6 +393,49 @@ func TestBuildReport_FailedAndInconclusiveAndNativeSanitize(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("partial_level2_reports_completed_pass_count_accurately", func(t *testing.T) {
+		drive := discovery.DriveInfo{
+			DiskNumber: 6,
+			DevicePath: `\\.\PHYSICALDRIVE6`,
+			Identity: discovery.StableIdentity{
+				Model:         "WDC WD40EFRX",
+				Serial:        "WD-PARTIAL-6",
+				CapacityBytes: 3 * 1048576,
+				Bus:           discovery.BusSATA,
+				Media:         discovery.MediaHDD,
+			},
+			LogicalSectorBytes: 512,
+			Eligibility:        discovery.EligibleOverwrite,
+		}
+		host := platform.EvaluateHost(26100, "amd64", "AuthenticAMD")
+
+		resZero := wipeengine.WipeResult{
+			Method:          wipeengine.MethodLevel2,
+			Outcome:         wipeengine.OutcomeInconclusive,
+			StartedAt:       started,
+			EndedAt:         stopped,
+			ProgressPercent: 12.5,
+			Passes: []wipeengine.PassStatus{
+				{Index: 1, Name: "Pass 1", Pattern: "0x00", State: "inconclusive"},
+				{Index: 2, Name: "Pass 2", Pattern: "0xFF", State: "pending"},
+				{Index: 3, Name: "Pass 3", Pattern: "crypto/rand", State: "pending"},
+			},
+		}
+		repZero := BuildReport(drive, resZero, host, "Clean Slate 1.0.0", stopped)
+		assertRowValue(t, repZero.Rows, "Progress reached", "12.5% (0 of 3 passes completed)")
+
+		resOne := resZero
+		resOne.ProgressPercent = 45.0
+		resOne.Passes = []wipeengine.PassStatus{
+			{Index: 1, Name: "Pass 1", Pattern: "0x00", State: "completed"},
+			{Index: 2, Name: "Pass 2", Pattern: "0xFF", State: "failed"},
+			{Index: 3, Name: "Pass 3", Pattern: "crypto/rand", State: "pending"},
+		}
+		resOne.Outcome = wipeengine.OutcomeFailed
+		repOne := BuildReport(drive, resOne, host, "Clean Slate 1.0.0", stopped)
+		assertRowValue(t, repOne.Rows, "Progress reached", "45.0% (1 of 3 passes completed)")
+	})
 }
 
 func assertStrictCRLF(t *testing.T, text string) {

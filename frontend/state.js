@@ -408,3 +408,174 @@ export function formatIsoTimestamp(iso) {
   const pad = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
+
+export function sameStableIdentity(driveA, driveB) {
+  const idA = driveA?.Identity;
+  const idB = driveB?.Identity;
+  if (!idA || !idB) {
+    return false;
+  }
+  const sSer = (idA.Serial || '').trim();
+  const oSer = (idB.Serial || '').trim();
+  const sUID = (idA.UniqueID || '').trim();
+  const oUID = (idB.UniqueID || '').trim();
+  if ((!sSer && !sUID) || (!oSer && !oUID)) {
+    return false;
+  }
+  if (sSer.toLowerCase() !== oSer.toLowerCase() || sUID.toLowerCase() !== oUID.toLowerCase()) {
+    return false;
+  }
+  if ((idA.Model || '').trim() !== (idB.Model || '').trim()) {
+    return false;
+  }
+  if (!idA.CapacityBytes || idA.CapacityBytes !== idB.CapacityBytes) {
+    return false;
+  }
+  if (idA.Bus !== idB.Bus || idA.Media !== idB.Media) {
+    return false;
+  }
+  return true;
+}
+
+export function reconcileScanSelection(drives, opts) {
+  const list = Array.isArray(drives) ? drives : [];
+  const screen = opts?.screen || 'target';
+  const selectedDiskNumber = opts?.selectedDiskNumber ?? null;
+  const selectedMethod = opts?.selectedMethod || '';
+  const prevDrive = opts?.prevDrive || null;
+  const globalBlockReason = (opts?.globalBlockReason || '').trim();
+
+  const existingAtSlot = list.find((d) => d.DiskNumber === selectedDiskNumber) || null;
+  const matchedByIdentity = prevDrive ? (list.find((d) => sameStableIdentity(d, prevDrive)) || null) : null;
+
+  let nextDiskNumber = null;
+  if (matchedByIdentity) {
+    nextDiskNumber = matchedByIdentity.DiskNumber;
+  } else if (existingAtSlot) {
+    nextDiskNumber = existingAtSlot.DiskNumber;
+  } else {
+    const preferred = list.find((d) => d.Eligibility === 'eligible_overwrite' || d.Eligibility === 'eligible_native_sanitize') || list[0];
+    nextDiskNumber = preferred ? preferred.DiskNumber : null;
+  }
+
+  let nextScreen = screen;
+  let nextMethod = selectedMethod;
+  let resetFromMethod = false;
+
+  if (screen === 'method') {
+    const identityMatchesInSlot = Boolean(existingAtSlot && prevDrive && sameStableIdentity(existingAtSlot, prevDrive));
+    const methodStillEnabled = Boolean(
+      identityMatchesInSlot &&
+      !globalBlockReason &&
+      deriveMethodCards(existingAtSlot).some((c) => c.enabled && c.id === selectedMethod)
+    );
+    if (!identityMatchesInSlot || !methodStillEnabled) {
+      nextScreen = 'target';
+      nextMethod = '';
+      resetFromMethod = true;
+    }
+  }
+
+  return {
+    screen: nextScreen,
+    selectedDiskNumber: nextDiskNumber,
+    selectedMethod: nextMethod,
+    resetFromMethod,
+  };
+}
+
+export function invalidatePreFlight(preFlight) {
+  if (!preFlight) {
+    return { passed: false, checks: [] };
+  }
+  return {
+    ...preFlight,
+    passed: false,
+    checks: [],
+  };
+}
+
+export function summarizePasses(res) {
+  if (!res) {
+    return '';
+  }
+  if (res.Method === 'native_sanitize') {
+    return res.SanitizeDetail || (res.Outcome === 'completed' ? 'Device-native sanitize completed' : 'Device-native sanitize did not complete');
+  }
+  const passes = Array.isArray(res.Passes) ? res.Passes : [];
+  if (passes.length === 0) {
+    return `${Math.round(res.ProgressPercent || 0)}%`;
+  }
+  const completedCount = passes.filter((p) => (p.State || '').toLowerCase() === 'completed').length;
+  if (res.Outcome === 'completed') {
+    return `${completedCount} of ${passes.length} written and verified`;
+  }
+  const active = passes.find((p) => {
+    const s = (p.State || '').toLowerCase();
+    return s === 'failed' || s === 'inconclusive' || s === 'writing' || s === 'verifying';
+  });
+  if (active) {
+    return `${completedCount} pass(es) verified · stopped in ${active.Name} (${Math.round(res.ProgressPercent || 0)}% overall)`;
+  }
+  return `${completedCount} of ${passes.length} pass(es) verified`;
+}
+
+export function buildResultFacts(res) {
+  const outcome = (res?.Outcome || 'inconclusive').toLowerCase();
+  let elapsedSec = -1;
+  if (res?.StartedAt && res?.EndedAt) {
+    const ms = new Date(res.EndedAt).getTime() - new Date(res.StartedAt).getTime();
+    if (Number.isFinite(ms) && ms >= 0) {
+      elapsedSec = ms / 1000;
+    }
+  }
+  const endLabel = outcome === 'completed' ? 'Ended' : 'Stopped';
+  const endText = elapsedSec >= 0
+    ? `${formatIsoTimestamp(res?.EndedAt)} (${formatDuration(elapsedSec)})`
+    : formatIsoTimestamp(res?.EndedAt);
+
+  const mismatches = Number(res?.Mismatches || 0);
+  const hasFailedLocation = (res?.FailedOffset !== null && res?.FailedOffset !== undefined) ||
+    (res?.FailedLBA !== null && res?.FailedLBA !== undefined) ||
+    (res?.FailedChunk !== null && res?.FailedChunk !== undefined);
+
+  let mismatchText = formatNumber(mismatches);
+  if (mismatches > 0 && res?.FailedOffset !== null && res?.FailedOffset !== undefined) {
+    const lbaText = res?.FailedLBA !== null && res?.FailedLBA !== undefined ? `, LBA ${formatNumber(res.FailedLBA)}` : '';
+    mismatchText = `${mismatchText}, at offset ${formatNumber(res.FailedOffset)} bytes (${formatBytes(res.FailedOffset, true)}${lbaText})`;
+  } else if (mismatches === 0 && outcome === 'inconclusive' && res?.Method !== 'native_sanitize') {
+    mismatchText = '0 before interruption';
+  }
+
+  const facts = [
+    { k: 'Method', v: methodDisplayTitle(res?.Method) },
+    { k: 'Started', v: formatIsoTimestamp(res?.StartedAt) },
+    { k: endLabel, v: endText },
+    { k: res?.Method === 'native_sanitize' ? 'Sanitize detail' : 'Passes', v: summarizePasses(res) },
+  ];
+
+  if (res?.Method !== 'native_sanitize') {
+    facts.push({ k: 'Read-back mismatches', v: mismatchText });
+    if (mismatches === 0 && hasFailedLocation) {
+      const loc = [];
+      if (res?.FailedOffset !== null && res?.FailedOffset !== undefined) {
+        loc.push(`offset ${formatNumber(res.FailedOffset)} bytes (${formatBytes(res.FailedOffset, true)})`);
+      }
+      if (res?.FailedLBA !== null && res?.FailedLBA !== undefined) {
+        loc.push(`LBA ${formatNumber(res.FailedLBA)}`);
+      }
+      if (res?.FailedChunk !== null && res?.FailedChunk !== undefined) {
+        loc.push(`chunk ${formatNumber(res.FailedChunk)}`);
+      }
+      facts.push({ k: 'Failure location', v: loc.join(', ') });
+    }
+  }
+  facts.push({ k: 'Errors', v: (res?.ErrMessage || '').trim() || 'None' });
+
+  return {
+    outcome,
+    endLabel,
+    endText,
+    facts,
+  };
+}

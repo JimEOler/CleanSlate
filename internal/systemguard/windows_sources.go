@@ -31,6 +31,7 @@ const (
 	hrRPCChangedMode uintptr = 0x80010106
 
 	// MSFT_Disk.BusType values (STORAGE_BUS_TYPE).
+	busTypeRAID              uint16 = 8
 	busTypeVirtual           uint16 = 14
 	busTypeFileBackedVirtual uint16 = 15
 	busTypeStorageSpaces     uint16 = 16
@@ -264,14 +265,7 @@ func (s *windowsTopologySource) Snapshot(ctx context.Context) (TopologySnapshot,
 					recordIssue(fmt.Errorf("read %s: %w", reagentPath, readErr))
 				}
 			} else {
-				loc, active, parseErr := parseReAgentXML(winREData)
-				if parseErr != nil {
-					recordIssue(fmt.Errorf("parse %s: %w", reagentPath, parseErr))
-				} else if active {
-					for _, dn := range matchWinRELedger(loc, wmiInfo) {
-						snap.ActiveWinREDisks[dn] = fmt.Sprintf("Active WinRE (%s)", loc.Path)
-					}
-				}
+				applyReAgentWinRE(&snap, winREData, wmiInfo, recordIssue)
 			}
 		}
 
@@ -820,6 +814,29 @@ type reAgentXMLDoc struct {
 	} `xml:"InstallState"`
 }
 
+func applyReAgentWinRE(snap *TopologySnapshot, data []byte, wmiInfo *wmiTopologyResult, recordIssue func(error)) {
+	loc, active, parseErr := parseReAgentXML(data)
+	if parseErr != nil {
+		if recordIssue != nil {
+			recordIssue(fmt.Errorf("parse ReAgent.xml: %w", parseErr))
+		}
+		return
+	}
+	if !active {
+		return
+	}
+	winREDisks := matchWinRELedger(loc, wmiInfo)
+	if len(winREDisks) == 0 {
+		if recordIssue != nil {
+			recordIssue(fmt.Errorf("active WinRE partition in ReAgent.xml could not be mapped to any physical disk"))
+		}
+		return
+	}
+	for _, dn := range winREDisks {
+		snap.ActiveWinREDisks[dn] = fmt.Sprintf("Active WinRE (%s)", loc.Path)
+	}
+}
+
 func parseReAgentXML(data []byte) (winRELocation, bool, error) {
 	var doc reAgentXMLDoc
 	if err := xml.Unmarshal(data, &doc); err != nil {
@@ -973,11 +990,8 @@ func collectWMITopology(ctx context.Context) (*wmiTopologyResult, error) {
 					res.dynamicOrPool[num] = "Clustered disk (MSFT_Disk.IsClustered)"
 				}
 				if busVal, ok := wmiGetUint16(item, "BusType"); ok {
-					switch busVal {
-					case busTypeStorageSpaces:
-						res.dynamicOrPool[num] = "Storage Spaces virtual disk (BusType=16)"
-					case busTypeVirtual, busTypeFileBackedVirtual:
-						res.dynamicOrPool[num] = fmt.Sprintf("Windows virtual disk (BusType=%d)", busVal)
+					if reason, protected := classifyDynamicOrPoolBusType(busVal); protected {
+						res.dynamicOrPool[num] = reason
 					}
 				}
 				return nil
@@ -1073,6 +1087,30 @@ func collectWMITopology(ctx context.Context) (*wmiTopologyResult, error) {
 	return res, nil
 }
 
+func classifyDynamicOrPoolBusType(busVal uint16) (string, bool) {
+	switch busVal {
+	case busTypeRAID:
+		return "RAID array whose underlying physical members cannot be safely resolved", true
+	case busTypeStorageSpaces:
+		return "Storage Spaces virtual disk (BusType=16)", true
+	case busTypeVirtual, busTypeFileBackedVirtual:
+		return fmt.Sprintf("Windows virtual disk (BusType=%d)", busVal), true
+	default:
+		return "", false
+	}
+}
+
+func classifyCOMInitCode(code uintptr) (uninit bool, ok bool) {
+	switch uint32(code) {
+	case uint32(hrSFalse):
+		return true, true
+	case uint32(hrRPCChangedMode):
+		return false, true
+	default:
+		return false, false
+	}
+}
+
 func withCOM(fn func() error) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -1081,13 +1119,12 @@ func withCOM(fn func() error) error {
 	if err != nil {
 		var oleErr *ole.OleError
 		if errors.As(err, &oleErr) {
-			switch oleErr.Code() {
-			case hrSFalse:
-				defer ole.CoUninitialize()
-			case hrRPCChangedMode:
-				// Thread already initialized in STA; proceed without CoUninitialize.
-			default:
+			uninit, ok := classifyCOMInitCode(oleErr.Code())
+			if !ok {
 				return fmt.Errorf("CoInitializeEx: %w", err)
+			}
+			if uninit {
+				defer ole.CoUninitialize()
 			}
 		} else {
 			return fmt.Errorf("CoInitializeEx: %w", err)
@@ -1154,7 +1191,7 @@ func execWMIQuery(ctx context.Context, svc *ole.IDispatch, wql string, fn func(i
 		if length == 0 {
 			if nextErr != nil {
 				var oleErr *ole.OleError
-				if !errors.As(nextErr, &oleErr) || oleErr.Code() != hrSFalse {
+				if !errors.As(nextErr, &oleErr) || uint32(oleErr.Code()) != uint32(hrSFalse) {
 					return fmt.Errorf("enum.Next: %w", nextErr)
 				}
 			}

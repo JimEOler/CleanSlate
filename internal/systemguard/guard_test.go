@@ -744,3 +744,64 @@ func TestWindowsSources_VariantArrayHelpers(t *testing.T) {
 		t.Fatalf("uint16sFromVariantValues = %v, want [2 5]", codes)
 	}
 }
+
+func TestWindowsSources_BusRAIDProtectedAndReAgentZeroDiskDiagnostic(t *testing.T) {
+	reason, protected := classifyDynamicOrPoolBusType(busTypeRAID)
+	if !protected || reason != "RAID array whose underlying physical members cannot be safely resolved" {
+		t.Fatalf("classifyDynamicOrPoolBusType(busTypeRAID) = (%q, %v)", reason, protected)
+	}
+
+	raidDrive := makeEligibleHDD(2, "RAID Array", "RAID-2222")
+	raidDrive.Identity.Bus = discovery.BusRAID
+	res := Evaluate([]discovery.DriveInfo{raidDrive}, TopologySnapshot{
+		DynamicOrPoolDisks: map[uint32]string{2: reason},
+	})
+	if res.Drives[0].Eligibility != discovery.Protected {
+		t.Fatalf("RAID drive Eligibility = %q, want %q", res.Drives[0].Eligibility, discovery.Protected)
+	}
+	if !strings.Contains(strings.Join(res.Drives[0].BlockReasons, "; "), reason) {
+		t.Fatalf("RAID drive BlockReasons = %v, want %q", res.Drives[0].BlockReasons, reason)
+	}
+
+	// Active ReAgent.xml matching 0 disks must record a fail-closed enumeration issue.
+	enabledXML := []byte(`<?xml version="1.0" encoding="utf-8"?>
+<WindowsRE version="2.0">
+  <WinreLocation path="\Recovery\WindowsRE" id="0" offset="255325110272" guid="{1C0DD982-7F09-4700-91CC-D022CD0FC638}"/>
+  <InstallState state="1"/>
+</WindowsRE>`)
+
+	snapEmpty := TopologySnapshot{ActiveWinREDisks: make(map[uint32]string)}
+	var issues []error
+	applyReAgentWinRE(&snapEmpty, enabledXML, &wmiTopologyResult{}, func(err error) {
+		issues = append(issues, err)
+	})
+	if len(issues) != 1 || !strings.Contains(issues[0].Error(), "active WinRE partition in ReAgent.xml could not be mapped to any physical disk") {
+		t.Fatalf("expected active WinRE 0-disk diagnostic issue, got %v", issues)
+	}
+	snapEmpty.EnumerationErr = errors.Join(issues...)
+	evalFailClosed := Evaluate([]discovery.DriveInfo{makeEligibleHDD(1, "Clean", "CLEAN-1")}, snapEmpty)
+	if evalFailClosed.GlobalBlockReason == "" || evalFailClosed.Drives[0].Eligibility != discovery.Blocked {
+		t.Fatalf("expected global fail-closed block on unmapped active WinRE, got %+v", evalFailClosed)
+	}
+
+	// Active ReAgent.xml matching disk 0 populates ActiveWinREDisks with 0 issues.
+	snapMatched := TopologySnapshot{ActiveWinREDisks: make(map[uint32]string)}
+	var matchedIssues []error
+	applyReAgentWinRE(&snapMatched, enabledXML, &wmiTopologyResult{
+		partGUIDToDisk: map[string][]uint32{"1C0DD982-7F09-4700-91CC-D022CD0FC638": {0}},
+		partOffsets:    map[uint32]map[uint64]struct{}{0: {255325110272: {}}},
+	}, func(err error) {
+		matchedIssues = append(matchedIssues, err)
+	})
+	if len(matchedIssues) != 0 {
+		t.Fatalf("unexpected issues when WinRE matched disk 0: %v", matchedIssues)
+	}
+	if _, ok := snapMatched.ActiveWinREDisks[0]; !ok {
+		t.Fatalf("expected disk 0 in ActiveWinREDisks, got %v", snapMatched.ActiveWinREDisks)
+	}
+
+	// Sign-extended RPC_E_CHANGED_MODE on amd64 must match cleanly.
+	if uninit, ok := classifyCOMInitCode(uintptr(0xFFFFFFFF80010106)); !ok || uninit {
+		t.Fatalf("classifyCOMInitCode(0xFFFFFFFF80010106) = (%v, %v), want (false, true)", uninit, ok)
+	}
+}

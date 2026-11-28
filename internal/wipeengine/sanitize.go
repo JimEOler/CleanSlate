@@ -157,7 +157,7 @@ func validateNativeSanitizeDrive(drive discovery.DriveInfo, disk RawDisk) error 
 	if !drive.NativeSanitizeSupported {
 		return errors.New("drive does not report supported device-native sanitize capability")
 	}
-	if drive.Eligibility != "" && drive.Eligibility != discovery.EligibleNativeSanitize {
+	if drive.Eligibility != discovery.EligibleNativeSanitize {
 		return fmt.Errorf("drive eligibility %q does not permit device-native sanitize", drive.Eligibility)
 	}
 

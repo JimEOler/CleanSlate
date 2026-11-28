@@ -33,6 +33,9 @@ const (
 
 	// EventWipeComplete is emitted once when a wipe or sanitize run reaches a terminal outcome.
 	EventWipeComplete = "wipe:complete"
+
+	// EventWipeCloseBlocked is emitted when window close is blocked while a wipe is active.
+	EventWipeCloseBlocked = "wipe:close-blocked"
 )
 
 // RuntimeBridge abstracts Wails runtime interactions so App can be unit-tested
@@ -82,6 +85,13 @@ type WipeCompletePayload struct {
 	Drive  discovery.DriveInfo   `json:"drive"`
 	Result wipeengine.WipeResult `json:"result"`
 	Report reporting.WipeReport  `json:"report"`
+}
+
+// WipeCloseBlockedPayload describes why window termination was refused during an active wipe.
+type WipeCloseBlockedPayload struct {
+	Method        wipeengine.WipeMethod `json:"method"`
+	CancelAllowed bool                  `json:"cancelAllowed"`
+	Message       string                `json:"message"`
 }
 
 // OverwriteRunner executes an overwrite wipe against a verified RawDisk handle.
@@ -187,9 +197,31 @@ func (a *App) Startup(ctx context.Context) {
 	a.mu.Unlock()
 }
 
-// BeforeClose prevents window termination (returns true) while a wipe is in progress.
+// BeforeClose prevents window termination (returns true) while a wipe is in progress,
+// emitting EventWipeCloseBlocked so the UI can surface inline guidance.
 func (a *App) BeforeClose(_ context.Context) bool {
-	return !a.CanClose()
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	running := a.wipeRunning
+	method := a.activeMethod
+	a.mu.Unlock()
+	if !running {
+		return false
+	}
+
+	cancelAllowed := method != wipeengine.MethodNativeSanitize
+	msg := "Close blocked while a wipe is running. Cancel the wipe first or wait for completion."
+	if !cancelAllowed {
+		msg = "Device-native sanitize cannot be interrupted or closed once submitted to drive firmware. Wait for firmware completion."
+	}
+	a.runtime().Emit(EventWipeCloseBlocked, WipeCloseBlockedPayload{
+		Method:        method,
+		CancelAllowed: cancelAllowed,
+		Message:       msg,
+	})
+	return true
 }
 
 // Shutdown cancels any active wipe context and immediately releases any held VolumeLease.

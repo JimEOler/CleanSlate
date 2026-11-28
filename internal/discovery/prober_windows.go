@@ -27,6 +27,7 @@ const (
 
 	storagePropertyStandardQuery          uint32 = 0
 	storageDeviceProperty                 uint32 = 0
+	storageDeviceIDProperty               uint32 = 2
 	storageAccessAlignmentProperty        uint32 = 6
 	storageDeviceSeekPenaltyProperty      uint32 = 7
 	storageAdapterProtocolSpecificProp    uint32 = 49
@@ -220,6 +221,10 @@ func mergeWMIAndIOCTL(wmiRec *wmiDiskRecord, devicePath string, ioctlProbe RawDi
 	}
 
 	out.IOCTLSerial = ioctlProbe.IOCTLSerial
+	out.UniqueIDs = append([]string(nil), ioctlProbe.UniqueIDs...)
+	if out.UniqueID == "" && ioctlProbe.UniqueID != "" {
+		out.UniqueID = ioctlProbe.UniqueID
+	}
 	out.IOCTLCapacityBytes = ioctlProbe.IOCTLCapacityBytes
 	out.IncursSeekPenalty = ioctlProbe.IncursSeekPenalty
 	out.NVMeSanicap = ioctlProbe.NVMeSanicap
@@ -269,6 +274,10 @@ func (p *windowsProber) ProbeDevicePath(ctx context.Context, devicePath string) 
 	}
 	defer windows.CloseHandle(handle)
 
+	return probeDeviceHandle(handle, trimmedPath)
+}
+
+func probeDeviceHandle(handle windows.Handle, trimmedPath string) (RawDiskProbe, error) {
 	capacityBytes, err := queryLengthInfo(handle)
 	if err != nil {
 		return RawDiskProbe{}, fmt.Errorf("IOCTL_DISK_GET_LENGTH_INFO on %s: %w", trimmedPath, err)
@@ -280,6 +289,12 @@ func (p *windowsProber) ProbeDevicePath(ctx context.Context, devicePath string) 
 	}
 
 	devDesc, _ := queryStorageDeviceDescriptor(handle)
+	uniqueIDs := QueryStorageDeviceIDs(handle)
+	var uniqueID string
+	if len(uniqueIDs) > 0 {
+		uniqueID = uniqueIDs[0]
+	}
+
 	logicalSector, physicalSector, _ := queryAccessAlignment(handle)
 	if logicalSector == 0 {
 		logicalSector = geomSectorBytes
@@ -311,6 +326,8 @@ func (p *windowsProber) ProbeDevicePath(ctx context.Context, devicePath string) 
 		DevicePath:          trimmedPath,
 		Model:               devDesc.Model,
 		IOCTLSerial:         devDesc.Serial,
+		UniqueID:            uniqueID,
+		UniqueIDs:           uniqueIDs,
 		IOCTLCapacityBytes:  capacityBytes,
 		LogicalSectorBytes:  logicalSector,
 		PhysicalSectorBytes: physicalSector,
@@ -437,6 +454,66 @@ func queryStorageDeviceDescriptor(handle windows.Handle) (deviceDescriptorInfo, 
 		Serial: serial,
 		Bus:    mapWindowsBusType(uint16(hdr.BusType)),
 	}, nil
+}
+
+// QueryStorageDeviceIDs queries StorageDeviceIdProperty (VPD Page 0x83) on an
+// open physical disk handle and returns device-associated hardware unique IDs.
+func QueryStorageDeviceIDs(handle windows.Handle) []string {
+	return QueryStorageDeviceIDsWithProperty(handle, storageDeviceIDProperty)
+}
+
+// QueryStorageDeviceIDsWithProperty queries IOCTL_STORAGE_QUERY_PROPERTY with
+// the supplied PropertyID for a STORAGE_DEVICE_ID_DESCRIPTOR, retrying up to
+// 65536 bytes when the reported descriptor size exceeds the initial 4096 buffer.
+func QueryStorageDeviceIDsWithProperty(handle windows.Handle, propertyID uint32) []string {
+	query := storagePropertyQuery{
+		PropertyID: propertyID,
+		QueryType:  storagePropertyStandardQuery,
+	}
+	buf := make([]byte, 4096)
+	var returned uint32
+	err := windows.DeviceIoControl(
+		handle,
+		ioctlStorageQueryProperty,
+		(*byte)(unsafe.Pointer(&query)),
+		uint32(unsafe.Sizeof(query)),
+		&buf[0],
+		uint32(len(buf)),
+		&returned,
+		nil,
+	)
+	if (err != nil && !errors.Is(err, windows.ERROR_MORE_DATA)) || returned < 12 {
+		return nil
+	}
+
+	descSize := binary.LittleEndian.Uint32(buf[4:8])
+	if descSize > uint32(len(buf)) {
+		retryLen := descSize
+		if retryLen > 65536 {
+			retryLen = 65536
+		}
+		buf = make([]byte, retryLen)
+		returned = 0
+		retryErr := windows.DeviceIoControl(
+			handle,
+			ioctlStorageQueryProperty,
+			(*byte)(unsafe.Pointer(&query)),
+			uint32(unsafe.Sizeof(query)),
+			&buf[0],
+			uint32(len(buf)),
+			&returned,
+			nil,
+		)
+		if (retryErr != nil && !(retryLen == 65536 && errors.Is(retryErr, windows.ERROR_MORE_DATA))) || returned < 12 {
+			return nil
+		}
+	}
+
+	validLen := int(returned)
+	if validLen > len(buf) {
+		validLen = len(buf)
+	}
+	return ParseStorageDeviceIDDescriptor(buf[:validLen])
 }
 
 func readCString(buf []byte, offset uint32, minOffset uint32) string {
@@ -627,6 +704,17 @@ func mapWindowsBusType(bus uint16) BusType {
 	}
 }
 
+func classifyCOMInitCode(code uintptr) (uninit bool, ok bool) {
+	switch uint32(code) {
+	case uint32(hrSFalse):
+		return true, true
+	case uint32(hrRPCChangedMode):
+		return false, true
+	default:
+		return false, false
+	}
+}
+
 func withCOM(fn func() error) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -635,13 +723,12 @@ func withCOM(fn func() error) error {
 	if err != nil {
 		var oleErr *ole.OleError
 		if errors.As(err, &oleErr) {
-			switch oleErr.Code() {
-			case hrSFalse:
-				defer ole.CoUninitialize()
-			case hrRPCChangedMode:
-				// Thread already initialized in STA; proceed without CoUninitialize.
-			default:
+			uninit, ok := classifyCOMInitCode(oleErr.Code())
+			if !ok {
 				return fmt.Errorf("CoInitializeEx: %w", err)
+			}
+			if uninit {
+				defer ole.CoUninitialize()
 			}
 		} else {
 			return fmt.Errorf("CoInitializeEx: %w", err)
@@ -708,7 +795,7 @@ func execWMIQuery(ctx context.Context, svc *ole.IDispatch, wql string, fn func(i
 		if length == 0 {
 			if nextErr != nil {
 				var oleErr *ole.OleError
-				if !errors.As(nextErr, &oleErr) || oleErr.Code() != hrSFalse {
+				if !errors.As(nextErr, &oleErr) || uint32(oleErr.Code()) != uint32(hrSFalse) {
 					return fmt.Errorf("enum.Next: %w", nextErr)
 				}
 			}
@@ -953,6 +1040,48 @@ func collectWMIDisks(ctx context.Context) (map[uint32]*wmiDiskRecord, error) {
 	return records, nil
 }
 
+func isRootDriveLetterAccessPath(trimmed string) bool {
+	if len(trimmed) < 2 || trimmed[1] != ':' {
+		return false
+	}
+	ch := trimmed[0]
+	isAlpha := (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
+	if !isAlpha {
+		return false
+	}
+	return len(trimmed) == 2 || (len(trimmed) == 3 && trimmed[2] == '\\')
+}
+
+func parsePartitionAccessPaths(initialLetter string, accessPaths []string) (driveLetter string, mountPoint string, guidPath string) {
+	trimmedInitial := strings.TrimSpace(initialLetter)
+	if isRootDriveLetterAccessPath(trimmedInitial) {
+		driveLetter = strings.ToUpper(trimmedInitial[:2]) + `\`
+	}
+
+	var dirMount string
+	for _, ap := range accessPaths {
+		trimmed := strings.TrimSpace(ap)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(trimmed), `\\?\volume{`) {
+			guidPath = trimmed
+		} else if isRootDriveLetterAccessPath(trimmed) {
+			if driveLetter == "" {
+				driveLetter = strings.ToUpper(trimmed[:2]) + `\`
+			}
+		} else if dirMount == "" {
+			dirMount = trimmed
+		}
+	}
+
+	mountPoint = driveLetter
+	if mountPoint == "" {
+		mountPoint = dirMount
+	}
+	return driveLetter, mountPoint, guidPath
+}
+
 func buildPartitionVolumeSummary(
 	partNum uint32,
 	letter string,
@@ -968,24 +1097,21 @@ func buildPartitionVolumeSummary(
 ) VolumeSummary {
 	var matched wmiVolumeRecord
 	var found bool
-	var guidPath string
 
+	driveLetter, mountPoint, guidPath := parsePartitionAccessPaths(letter, accessPaths)
 	for _, ap := range accessPaths {
 		trimmed := strings.TrimSpace(ap)
-		if strings.HasPrefix(strings.ToLower(trimmed), `\\?\volume{`) {
-			guidPath = trimmed
-		} else if letter == "" && len(trimmed) >= 2 && trimmed[1] == ':' {
-			letter = strings.ToUpper(trimmed[:2]) + `\`
+		if trimmed == "" {
+			continue
 		}
-		if !found {
-			if vol, ok := volumesByPath[normalizeVolumePath(trimmed)]; ok {
-				matched = vol
-				found = true
-			}
+		if vol, ok := volumesByPath[normalizeVolumePath(trimmed)]; ok {
+			matched = vol
+			found = true
+			break
 		}
 	}
-	if !found && letter != "" {
-		if vol, ok := volumesByLetter[strings.ToUpper(letter)]; ok {
+	if !found && driveLetter != "" {
+		if vol, ok := volumesByLetter[strings.ToUpper(driveLetter)]; ok {
 			matched = vol
 			found = true
 		}
@@ -993,7 +1119,7 @@ func buildPartitionVolumeSummary(
 
 	out := VolumeSummary{
 		GUID:       guidPath,
-		MountPoint: letter,
+		MountPoint: mountPoint,
 		SizeBytes:  partSize,
 		Role:       classifyPartitionRole(partNum, gptType, mbrType, isBoot, isSystem, isActive),
 	}
@@ -1001,7 +1127,7 @@ func buildPartitionVolumeSummary(
 		if matched.GUID != "" {
 			out.GUID = matched.GUID
 		}
-		if matched.MountPoint != "" {
+		if matched.MountPoint != "" && (out.MountPoint == "" || driveLetter != "") {
 			out.MountPoint = matched.MountPoint
 		}
 		out.Label = matched.Label

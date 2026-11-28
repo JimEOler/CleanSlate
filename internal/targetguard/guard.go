@@ -162,7 +162,10 @@ func (a *Authorizer) RunPreFlight(ctx context.Context, selected discovery.DriveI
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return failAt(3, err, resolved), nil
+		if evaluated.Identity.CapacityBytes == 0 && strings.TrimSpace(evaluated.DevicePath) == "" {
+			evaluated = resolved
+		}
+		return failAt(3, err, evaluated), nil
 	}
 	resolved = evaluated
 	checks[3].Passed = true
@@ -303,7 +306,10 @@ func (a *Authorizer) evaluateTargetProtection(
 
 	guardRes := systemguard.Evaluate(drives, topoSnap)
 	if guardRes.GlobalBlockReason != "" {
-		return discovery.DriveInfo{}, systemguard.TopologySnapshot{}, errors.New(guardRes.GlobalBlockReason)
+		if matched, matchErr := findMatchingDrive(guardRes.Drives, selected); matchErr == nil {
+			return matched, topoSnap, errors.New(guardRes.GlobalBlockReason)
+		}
+		return discovery.DriveInfo{}, topoSnap, errors.New(guardRes.GlobalBlockReason)
 	}
 
 	evaluated, err := findMatchingDrive(guardRes.Drives, selected)
@@ -319,7 +325,7 @@ func (a *Authorizer) evaluateTargetProtection(
 		if detail == "" {
 			detail = string(evaluated.Eligibility)
 		}
-		return discovery.DriveInfo{}, systemguard.TopologySnapshot{}, fmt.Errorf("target drive %d is not eligible (%s): %s", evaluated.DiskNumber, evaluated.Eligibility, detail)
+		return evaluated, topoSnap, fmt.Errorf("target drive %d is not eligible (%s): %s", evaluated.DiskNumber, evaluated.Eligibility, detail)
 	}
 
 	return evaluated, topoSnap, nil
@@ -487,10 +493,19 @@ func verifyRawProbeIdentity(probe discovery.RawDiskProbe, expected discovery.Sta
 		probeSer = wmiSer
 	}
 	probeUID := strings.TrimSpace(probe.UniqueID)
+	probeUIDs := make([]string, 0, 1+len(probe.UniqueIDs))
+	if probeUID != "" {
+		probeUIDs = append(probeUIDs, probeUID)
+	}
+	for _, uid := range probe.UniqueIDs {
+		if trimmed := strings.TrimSpace(uid); trimmed != "" {
+			probeUIDs = append(probeUIDs, trimmed)
+		}
+	}
 	expSer := strings.TrimSpace(expected.Serial)
 	expUID := strings.TrimSpace(expected.UniqueID)
 
-	if probeSer == "" && probeUID == "" {
+	if probeSer == "" && len(probeUIDs) == 0 {
 		return fmt.Errorf("opened device handle %s reported neither serial nor unique ID", devicePath)
 	}
 	if expSer != "" {
@@ -498,18 +513,18 @@ func verifyRawProbeIdentity(probe discovery.RawDiskProbe, expected discovery.Sta
 			if !strings.EqualFold(probeSer, expSer) {
 				return fmt.Errorf("device %s serial %q does not match expected %q", devicePath, probeSer, expSer)
 			}
-		} else if expUID == "" || !strings.EqualFold(probeUID, expUID) {
+		} else if expUID == "" || !discovery.MatchesAnyUniqueID(expUID, probeUIDs) {
 			return fmt.Errorf("device %s did not report expected serial %q", devicePath, expSer)
 		}
 	} else {
 		if probeSer != "" {
 			return fmt.Errorf("device %s reported unexpected serial %q", devicePath, probeSer)
 		}
-		if expUID == "" || !strings.EqualFold(probeUID, expUID) {
+		if expUID == "" || !discovery.MatchesAnyUniqueID(expUID, probeUIDs) {
 			return fmt.Errorf("device %s unique ID %q does not match expected %q", devicePath, probeUID, expUID)
 		}
 	}
-	if expUID != "" && probeUID != "" && !strings.EqualFold(probeUID, expUID) {
+	if expUID != "" && len(probeUIDs) > 0 && !discovery.MatchesAnyUniqueID(expUID, probeUIDs) {
 		return fmt.Errorf("device %s unique ID %q does not match expected %q", devicePath, probeUID, expUID)
 	}
 

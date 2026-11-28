@@ -13,6 +13,10 @@ import {
   estimateOverwriteSeconds,
   buildConfirmationSummary,
   escapeHtml,
+  sameStableIdentity,
+  reconcileScanSelection,
+  invalidatePreFlight,
+  buildResultFacts,
 } from '../frontend/state.js';
 
 const eligibleHDD = {
@@ -273,4 +277,112 @@ test('escapeHtml escapes HTML special characters safely', () => {
     escapeHtml('<img src=x onerror="alert(\'xss\')">&'),
     '&lt;img src=x onerror=&quot;alert(&#39;xss&#39;)&quot;&gt;&amp;'
   );
+});
+
+test('reconcileScanSelection resets method screen when selected drive disappears, changes identity, or loses eligibility', () => {
+  const sameRescan = reconcileScanSelection([eligibleHDD, eligibleNVMe], {
+    screen: 'method',
+    selectedDiskNumber: 1,
+    selectedMethod: 'level1',
+    prevDrive: eligibleHDD,
+    globalBlockReason: '',
+  });
+  assert.equal(sameRescan.screen, 'method');
+  assert.equal(sameRescan.selectedDiskNumber, 1);
+  assert.equal(sameRescan.selectedMethod, 'level1');
+  assert.equal(sameRescan.resetFromMethod, false);
+
+  const disappeared = reconcileScanSelection([eligibleNVMe], {
+    screen: 'method',
+    selectedDiskNumber: 1,
+    selectedMethod: 'level1',
+    prevDrive: eligibleHDD,
+    globalBlockReason: '',
+  });
+  assert.equal(disappeared.screen, 'target');
+  assert.equal(disappeared.selectedMethod, '');
+  assert.equal(disappeared.selectedDiskNumber, 3);
+  assert.equal(disappeared.resetFromMethod, true);
+
+  const swappedAtSameSlot = {
+    ...eligibleHDD,
+    Identity: { ...eligibleHDD.Identity, Serial: 'DIFFERENT-SERIAL' },
+  };
+  const swapped = reconcileScanSelection([swappedAtSameSlot], {
+    screen: 'method',
+    selectedDiskNumber: 1,
+    selectedMethod: 'level1',
+    prevDrive: eligibleHDD,
+    globalBlockReason: '',
+  });
+  assert.equal(swapped.screen, 'target');
+  assert.equal(swapped.selectedMethod, '');
+  assert.equal(swapped.resetFromMethod, true);
+
+  const protectedNow = {
+    ...eligibleHDD,
+    Eligibility: 'protected',
+  };
+  const lostEligibility = reconcileScanSelection([protectedNow], {
+    screen: 'method',
+    selectedDiskNumber: 1,
+    selectedMethod: 'level1',
+    prevDrive: eligibleHDD,
+    globalBlockReason: '',
+  });
+  assert.equal(lostEligibility.screen, 'target');
+  assert.equal(lostEligibility.selectedMethod, '');
+  assert.equal(lostEligibility.resetFromMethod, true);
+  assert.equal(sameStableIdentity(eligibleHDD, protectedNow), true);
+});
+
+test('buildResultFacts separates Failure location when Mismatches === 0 and appends offset when Mismatches > 0', () => {
+  const ioErrorZeroMismatch = buildResultFacts({
+    Method: 'level1',
+    Outcome: 'failed',
+    StartedAt: '2026-11-28T04:00:00Z',
+    EndedAt: '2026-11-28T04:01:00Z',
+    Mismatches: 0,
+    FailedOffset: 1048576,
+    FailedLBA: 2048,
+    FailedChunk: 1,
+    ErrMessage: 'WriteFile failed: I/O device error',
+    Passes: [{ Index: 1, Name: 'Pass 1', Pattern: '0x00', State: 'failed' }],
+  });
+  const mismatchRow = ioErrorZeroMismatch.facts.find((f) => f.k === 'Read-back mismatches');
+  const failureLocRow = ioErrorZeroMismatch.facts.find((f) => f.k === 'Failure location');
+  assert.equal(mismatchRow.v, '0');
+  assert.ok(failureLocRow, 'expected separate Failure location row when Mismatches === 0');
+  assert.match(failureLocRow.v, /offset 1,048,576 bytes/);
+  assert.match(failureLocRow.v, /LBA 2,048/);
+
+  const readBackMismatch = buildResultFacts({
+    Method: 'level1',
+    Outcome: 'failed',
+    StartedAt: '2026-11-28T04:00:00Z',
+    EndedAt: '2026-11-28T04:01:00Z',
+    Mismatches: 3,
+    FailedOffset: 1048576,
+    FailedLBA: 2048,
+    ErrMessage: 'read-back mismatch',
+    Passes: [{ Index: 1, Name: 'Pass 1', Pattern: '0x00', State: 'failed' }],
+  });
+  const mismatchWithLoc = readBackMismatch.facts.find((f) => f.k === 'Read-back mismatches');
+  const noSeparateRow = readBackMismatch.facts.find((f) => f.k === 'Failure location');
+  assert.match(mismatchWithLoc.v, /^3, at offset 1,048,576 bytes/);
+  assert.match(mismatchWithLoc.v, /LBA 2,048/);
+  assert.equal(noSeparateRow, undefined);
+});
+
+test('invalidatePreFlight clears stale green checkmarks and sets passed=false', () => {
+  const pf = {
+    passed: true,
+    checks: makePassingChecks(),
+    drive: eligibleHDD,
+  };
+  const invalidated = invalidatePreFlight(pf);
+  assert.equal(invalidated.passed, false);
+  assert.deepEqual(invalidated.checks, []);
+  assert.equal(invalidated.drive, eligibleHDD);
+  assert.equal(canStartWipe(invalidated, true), false);
 });

@@ -99,6 +99,35 @@ func (s StableIdentity) Matches(other StableIdentity) bool {
 	return true
 }
 
+// NormalizeUniqueIDToken normalizes hardware unique identifiers (NAA, EUI-64, NGUID)
+// by trimming prefixes/separators and lowercasing for cross-source comparison.
+func NormalizeUniqueIDToken(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.TrimPrefix(s, "naa.")
+	s = strings.TrimPrefix(s, "eui.")
+	replacer := strings.NewReplacer("-", "", ":", "", " ", "")
+	return replacer.Replace(s)
+}
+
+// MatchesAnyUniqueID reports whether expectedUID matches any candidate identifier
+// after token normalization (or via 64-bit+ substring containment for compound IDs).
+func MatchesAnyUniqueID(expectedUID string, candidateIDs []string) bool {
+	normExp := NormalizeUniqueIDToken(expectedUID)
+	if normExp == "" {
+		return false
+	}
+	for _, id := range candidateIDs {
+		normCand := NormalizeUniqueIDToken(id)
+		if normCand == "" {
+			continue
+		}
+		if normCand == normExp || (len(normCand) >= 16 && strings.Contains(normExp, normCand)) || (len(normExp) >= 16 && strings.Contains(normCand, normExp)) {
+			return true
+		}
+	}
+	return false
+}
+
 // VolumeSummary describes a partition or volume residing on a physical disk.
 type VolumeSummary struct {
 	GUID        string
@@ -138,6 +167,7 @@ type RawDiskProbe struct {
 	WMISerial           string
 	IOCTLSerial         string
 	UniqueID            string
+	UniqueIDs           []string
 	WMICapacityBytes    uint64
 	IOCTLCapacityBytes  uint64
 	LogicalSectorBytes  uint32

@@ -1,6 +1,7 @@
 import {
   STEP_NAMES,
   buildConfirmationSummary,
+  buildResultFacts,
   canStartWipe,
   createInitialProgress,
   defaultMethodForDrive,
@@ -12,11 +13,11 @@ import {
   formatBytes,
   formatDuration,
   formatHostBadge,
-  formatIsoTimestamp,
   formatNumber,
   formatThroughput,
   formatVolumeDisplayName,
-  methodDisplayTitle,
+  invalidatePreFlight,
+  reconcileScanSelection,
   sanitizeMethodLabel,
 } from './state.js';
 
@@ -61,6 +62,7 @@ const state = {
   scanError: '',
 
   selectedDiskNumber: null,
+  activeDrive: null,
   selectedMethod: '',
 
   preFlight: null,
@@ -74,6 +76,7 @@ const state = {
   wipeCancelPrompt: false,
   wipeCancelling: false,
   wipeCancelError: '',
+  closeBlockedNotice: '',
 
   lastPayload: null,
   reportNotice: '',
@@ -83,6 +86,15 @@ const state = {
 };
 
 let copyTimerId = null;
+let preFlightReqId = 0;
+
+function clearCopyTimer() {
+  if (copyTimerId) {
+    clearTimeout(copyTimerId);
+    copyTimerId = null;
+  }
+  state.copiedRecently = false;
+}
 
 function appApi() {
   return window.go?.gui?.App || null;
@@ -107,6 +119,9 @@ function isRailLocked() {
 }
 
 function selectedDrive() {
+  if ((state.screen === 'confirm' || state.screen === 'wipe') && state.activeDrive) {
+    return state.activeDrive;
+  }
   const drives = state.scanResult?.drives || [];
   if (state.screen === 'confirm' && state.preFlight?.drive && state.preFlight.drive.DiskNumber === state.selectedDiskNumber) {
     return state.preFlight.drive;
@@ -541,7 +556,14 @@ function renderConfirmScreen(drive) {
   const summary = buildConfirmationSummary(confirmDrive, state.selectedMethod);
 
   let actionBoxHtml = '';
-  if (state.preFlightError || !passed) {
+  if (state.startError) {
+    actionBoxHtml = `
+      <div class="notice notice--danger" role="alert">
+        <div class="notice-title">Wipe refused</div>
+        <div>${escapeHtml(state.startError)} Re-run safety checks before trying again.</div>
+      </div>
+    `;
+  } else if (state.preFlightError || !passed) {
     const errDetail = state.preFlightError || pf?.error || 'One or more safety checks failed. Volume locks were released.';
     actionBoxHtml = `
       <div class="notice notice--danger" role="alert">
@@ -568,24 +590,24 @@ function renderConfirmScreen(drive) {
     `;
   }
 
-  const startErrorHtml = state.startError
-    ? `<div class="notice notice--danger" role="alert"><div class="notice-title">Wipe refused</div><div>${escapeHtml(state.startError)}</div></div>`
-    : '';
-
   const startEnabled = canStartWipe(pf, state.confirmed) && !state.wipeStarting;
+  const headingText = state.startError
+    ? 'Wipe refused. Re-run safety checks.'
+    : passed
+      ? 'Safety checks passed. Confirm the wipe.'
+      : 'Safety checks failed. Wipe cannot proceed.';
 
   return {
     body: `
-      <h1 class="screen-heading">${passed ? 'Safety checks passed. Confirm the wipe.' : 'Safety checks failed. Wipe cannot proceed.'}</h1>
+      <h1 class="screen-heading">${headingText}</h1>
       ${checksHtml}
       ${actionBoxHtml}
-      ${startErrorHtml}
     `,
     footer: `
       <div class="footer-note">Checks run again when you press Wipe Drive.</div>
       <button type="button" class="btn" data-action="cancel-preflight" ${state.wipeStarting ? 'disabled' : ''}>Back</button>
-      ${(!passed || state.preFlightError)
-        ? `<button type="button" class="btn btn--primary" data-action="run-checks">Re-run Checks</button>`
+      ${(!passed || state.preFlightError || state.startError)
+        ? `<button type="button" class="btn btn--primary" data-action="run-checks">Re-run Safety Checks</button>`
         : `<button type="button" id="wipe-drive-btn" class="btn btn--danger" data-action="start-wipe" ${startEnabled ? '' : 'disabled'}>${state.wipeStarting ? 'Starting Wipe…' : 'Wipe Drive'}</button>`
       }
     `,
@@ -693,7 +715,7 @@ function renderPassNode(pass, index, total, method, progress) {
   `;
 }
 
-function renderWipeScreen(drive) {
+function computeWipeRenderData(drive) {
   const prog = state.progress || createInitialProgress(drive, state.selectedMethod);
   const method = prog.Method || state.selectedMethod;
   const passes = Array.isArray(prog.Passes) && prog.Passes.length > 0
@@ -712,11 +734,73 @@ function renderWipeScreen(drive) {
     .map((p, idx) => renderPassNode(p, idx, passes.length, method, prog))
     .join('');
 
-  const sanitizeNotice = isSanitize
+  const elapsedText = formatDuration((prog.Elapsed || 0) / 1e9);
+  const remainingText = isSanitize
+    ? 'Managed by firmware'
+    : (prog.Remaining > 0 ? formatDuration(prog.Remaining / 1e9) : 'Estimating…');
+  const throughputText = isSanitize ? '—' : formatThroughput(prog.ThroughputBps);
+  const offsetText = isSanitize ? 'Full media' : formatBytes(prog.CurrentOffset, true);
+  const canCancel = Boolean(prog.CancelAllowed) && !isSanitize;
+
+  return {
+    method,
+    isSanitize,
+    headerTitle,
+    headerRight,
+    timelineHtml,
+    elapsedText,
+    remainingText,
+    throughputText,
+    offsetText,
+    canCancel,
+  };
+}
+
+function updateWipeScreenInPlace() {
+  const titleEl = document.getElementById('wipe-header-title');
+  const overallEl = document.getElementById('wipe-header-overall');
+  const timelineEl = document.getElementById('wipe-timeline');
+  const elapsedEl = document.getElementById('wipe-tel-elapsed');
+  const remainingEl = document.getElementById('wipe-tel-remaining');
+  const throughputEl = document.getElementById('wipe-tel-throughput');
+  const offsetEl = document.getElementById('wipe-tel-offset');
+  if (!titleEl || !overallEl || !timelineEl || !elapsedEl || !remainingEl || !throughputEl || !offsetEl) {
+    return false;
+  }
+
+  const data = computeWipeRenderData(selectedDrive());
+  titleEl.textContent = data.headerTitle;
+  overallEl.textContent = data.headerRight;
+  timelineEl.innerHTML = data.timelineHtml;
+  elapsedEl.textContent = data.elapsedText;
+  remainingEl.textContent = data.remainingText;
+  throughputEl.textContent = data.throughputText;
+  offsetEl.textContent = data.offsetText;
+
+  const cancelBtn = document.getElementById('wipe-cancel-btn');
+  if (cancelBtn) {
+    cancelBtn.disabled = !(data.canCancel && !state.wipeCancelPrompt && !state.wipeCancelling);
+  }
+  return true;
+}
+
+function renderWipeScreen(drive) {
+  const data = computeWipeRenderData(drive);
+
+  const sanitizeNotice = data.isSanitize
     ? `<div class="notice notice--warning"><div class="notice-title">Firmware command in progress</div><div>Device-native sanitize executes inside the drive controller and cannot be safely cancelled once submitted.</div></div>`
     : '';
 
-  const cancelConfirmHtml = (!isSanitize && state.wipeCancelPrompt)
+  const closeBlockedBanner = state.closeBlockedNotice
+    ? `
+      <div class="notice ${data.isSanitize ? '' : 'notice--warning'}" role="status">
+        <div class="notice-title">${data.isSanitize ? 'Close blocked during firmware sanitize' : 'Close blocked while wipe is active'}</div>
+        <div>${escapeHtml(state.closeBlockedNotice)}</div>
+      </div>
+    `
+    : '';
+
+  const cancelConfirmHtml = (!data.isSanitize && state.wipeCancelPrompt)
     ? `
       <div class="cancel-confirm-bar" role="alertdialog" aria-label="Confirm wipe cancellation">
         <div><strong>Stop wipe now?</strong> Stopping early leaves the drive partially overwritten and marks the result Inconclusive.</div>
@@ -734,74 +818,45 @@ function renderWipeScreen(drive) {
     ? `<div class="notice notice--danger">${escapeHtml(state.wipeCancelError)}</div>`
     : '';
 
-  const elapsedText = formatDuration((prog.Elapsed || 0) / 1e9);
-  const remainingText = isSanitize
-    ? 'Managed by firmware'
-    : (prog.Remaining > 0 ? formatDuration(prog.Remaining / 1e9) : 'Estimating…');
-  const throughputText = isSanitize ? '—' : formatThroughput(prog.ThroughputBps);
-  const offsetText = isSanitize ? 'Full media' : formatBytes(prog.CurrentOffset, true);
-
-  const canCancel = Boolean(prog.CancelAllowed) && !isSanitize;
-  const footNote = isSanitize
+  const footNote = data.isSanitize
     ? 'Device-native sanitize cannot be cancelled once submitted to firmware.'
     : 'Keep this PC on and the drive connected.';
 
   return {
     body: `
       <div class="progress-header">
-        <h1 class="screen-heading">${escapeHtml(headerTitle)}</h1>
-        <div class="progress-overall">${escapeHtml(headerRight)}</div>
+        <h1 id="wipe-header-title" class="screen-heading">${escapeHtml(data.headerTitle)}</h1>
+        <div id="wipe-header-overall" class="progress-overall">${escapeHtml(data.headerRight)}</div>
       </div>
-      <div class="timeline">${timelineHtml}</div>
+      <div id="wipe-timeline" class="timeline">${data.timelineHtml}</div>
       ${sanitizeNotice}
+      ${closeBlockedBanner}
       ${cancelConfirmHtml}
       ${cancelErrHtml}
       <div class="telemetry-grid">
         <div>
           <div class="telemetry-label">Elapsed</div>
-          <div class="telemetry-value">${escapeHtml(elapsedText)}</div>
+          <div id="wipe-tel-elapsed" class="telemetry-value">${escapeHtml(data.elapsedText)}</div>
         </div>
         <div>
           <div class="telemetry-label">Remaining (est.)</div>
-          <div class="telemetry-value">${escapeHtml(remainingText)}</div>
+          <div id="wipe-tel-remaining" class="telemetry-value">${escapeHtml(data.remainingText)}</div>
         </div>
         <div>
           <div class="telemetry-label">Throughput</div>
-          <div class="telemetry-value">${escapeHtml(throughputText)}</div>
+          <div id="wipe-tel-throughput" class="telemetry-value">${escapeHtml(data.throughputText)}</div>
         </div>
         <div>
           <div class="telemetry-label">Current offset</div>
-          <div class="telemetry-value">${escapeHtml(offsetText)}</div>
+          <div id="wipe-tel-offset" class="telemetry-value">${escapeHtml(data.offsetText)}</div>
         </div>
       </div>
     `,
     footer: `
       <div class="footer-note">${escapeHtml(footNote)}</div>
-      <button type="button" class="btn" data-action="prompt-cancel-wipe" ${canCancel && !state.wipeCancelPrompt && !state.wipeCancelling ? '' : 'disabled'}>Cancel Wipe</button>
+      <button type="button" id="wipe-cancel-btn" class="btn" data-action="prompt-cancel-wipe" ${data.canCancel && !state.wipeCancelPrompt && !state.wipeCancelling ? '' : 'disabled'}>Cancel Wipe</button>
     `,
   };
-}
-
-function summarizePasses(res) {
-  if (res.Method === 'native_sanitize') {
-    return res.SanitizeDetail || (res.Outcome === 'completed' ? 'Device-native sanitize completed' : 'Device-native sanitize did not complete');
-  }
-  const passes = Array.isArray(res.Passes) ? res.Passes : [];
-  if (passes.length === 0) {
-    return `${Math.round(res.ProgressPercent || 0)}%`;
-  }
-  const completedCount = passes.filter((p) => (p.State || '').toLowerCase() === 'completed').length;
-  if (res.Outcome === 'completed') {
-    return `${completedCount} of ${passes.length} written and verified`;
-  }
-  const active = passes.find((p) => {
-    const s = (p.State || '').toLowerCase();
-    return s === 'failed' || s === 'inconclusive' || s === 'writing' || s === 'verifying';
-  });
-  if (active) {
-    return `${completedCount} pass(es) verified · stopped in ${active.Name} (${Math.round(res.ProgressPercent || 0)}% overall)`;
-  }
-  return `${completedCount} of ${passes.length} pass(es) verified`;
 }
 
 function renderResultScreen() {
@@ -814,7 +869,7 @@ function renderResultScreen() {
     };
   }
 
-  const outcome = (res.Outcome || 'inconclusive').toLowerCase();
+  const { outcome, facts } = buildResultFacts(res);
   let pillClass = 'pill--inconclusive';
   let pillLabel = 'Inconclusive';
   if (outcome === 'completed') {
@@ -824,37 +879,6 @@ function renderResultScreen() {
     pillClass = 'pill--failed';
     pillLabel = 'Failed';
   }
-
-  let elapsedSec = -1;
-  if (res.StartedAt && res.EndedAt) {
-    const ms = new Date(res.EndedAt).getTime() - new Date(res.StartedAt).getTime();
-    if (Number.isFinite(ms) && ms >= 0) {
-      elapsedSec = ms / 1000;
-    }
-  }
-  const endLabel = outcome === 'completed' ? 'Ended' : 'Stopped';
-  const endText = elapsedSec >= 0
-    ? `${formatIsoTimestamp(res.EndedAt)} (${formatDuration(elapsedSec)})`
-    : formatIsoTimestamp(res.EndedAt);
-
-  let mismatchText = formatNumber(res.Mismatches || 0);
-  if (res.FailedOffset !== null && res.FailedOffset !== undefined) {
-    const lbaText = res.FailedLBA !== null && res.FailedLBA !== undefined ? `, LBA ${formatNumber(res.FailedLBA)}` : '';
-    mismatchText = `${mismatchText}, at offset ${formatNumber(res.FailedOffset)} bytes (${formatBytes(res.FailedOffset, true)}${lbaText})`;
-  } else if (outcome === 'inconclusive' && res.Method !== 'native_sanitize') {
-    mismatchText = `${mismatchText} before interruption`;
-  }
-
-  const facts = [
-    { k: 'Method', v: methodDisplayTitle(res.Method) },
-    { k: 'Started', v: formatIsoTimestamp(res.StartedAt) },
-    { k: endLabel, v: endText },
-    { k: res.Method === 'native_sanitize' ? 'Sanitize detail' : 'Passes', v: summarizePasses(res) },
-  ];
-  if (res.Method !== 'native_sanitize') {
-    facts.push({ k: 'Read-back mismatches', v: mismatchText });
-  }
-  facts.push({ k: 'Errors', v: (res.ErrMessage || '').trim() || 'None' });
 
   const factsHtml = facts
     .map((f) => `<div class="kv-key">${escapeHtml(f.k)}</div><div class="kv-val">${escapeHtml(f.v)}</div>`)
@@ -986,6 +1010,8 @@ async function scanDrives() {
   if (!api) {
     return;
   }
+  clearCopyTimer();
+  const prevDrive = selectedDrive();
   state.scanning = true;
   state.scanError = '';
   render();
@@ -993,19 +1019,26 @@ async function scanDrives() {
   try {
     const res = await api.ScanDrives();
     const drives = Array.isArray(res?.drives) ? res.drives : [];
+    const globalBlockReason = res?.globalBlockReason || '';
     state.scanResult = {
       drives,
-      globalBlockReason: res?.globalBlockReason || '',
+      globalBlockReason,
       mappedVolumeCount: res?.mappedVolumeCount || 0,
       scannedAt: res?.scannedAt || '',
     };
 
-    const existing = drives.find((d) => d.DiskNumber === state.selectedDiskNumber);
-    if (existing) {
-      state.selectedDiskNumber = existing.DiskNumber;
-    } else {
-      const preferred = drives.find((d) => d.Eligibility === 'eligible_overwrite' || d.Eligibility === 'eligible_native_sanitize') || drives[0];
-      state.selectedDiskNumber = preferred ? preferred.DiskNumber : null;
+    const reconciled = reconcileScanSelection(drives, {
+      screen: state.screen,
+      selectedDiskNumber: state.selectedDiskNumber,
+      selectedMethod: state.selectedMethod,
+      prevDrive,
+      globalBlockReason,
+    });
+    state.selectedDiskNumber = reconciled.selectedDiskNumber;
+    state.screen = reconciled.screen;
+    state.selectedMethod = reconciled.selectedMethod;
+    if (reconciled.resetFromMethod) {
+      state.activeDrive = null;
     }
   } catch (err) {
     state.scanError = errorMessage(err);
@@ -1022,9 +1055,11 @@ async function runSafetyChecks() {
     return;
   }
 
+  const reqId = ++preFlightReqId;
   state.preFlightLoading = true;
   state.preFlightError = '';
   state.preFlight = null;
+  state.activeDrive = null;
   state.confirmed = false;
   state.startError = '';
   state.screen = 'confirm';
@@ -1032,19 +1067,58 @@ async function runSafetyChecks() {
 
   try {
     const resp = await api.RunSafetyChecks(drive.DiskNumber, state.selectedMethod);
+    if (reqId !== preFlightReqId || state.screen !== 'confirm') {
+      if (resp?.passed) {
+        try {
+          await api.CancelPreFlight();
+        } catch {
+          // Ignore defensive cleanup error on superseded pre-flight call.
+        }
+      }
+      return;
+    }
     state.preFlight = resp;
+    if (resp?.drive && (resp.drive.DevicePath || resp.drive.Identity?.CapacityBytes)) {
+      state.activeDrive = resp.drive;
+      if (Number.isFinite(resp.drive.DiskNumber)) {
+        state.selectedDiskNumber = resp.drive.DiskNumber;
+      }
+    }
     if (!resp?.passed && resp?.error) {
       state.preFlightError = resp.error;
     }
   } catch (err) {
+    if (reqId !== preFlightReqId || state.screen !== 'confirm') {
+      return;
+    }
     state.preFlightError = errorMessage(err);
   } finally {
-    state.preFlightLoading = false;
-    render();
+    if (reqId === preFlightReqId) {
+      state.preFlightLoading = false;
+      render();
+    }
   }
 }
 
 async function cancelPreFlight() {
+  preFlightReqId += 1;
+  state.preFlightLoading = false;
+  state.preFlight = null;
+  state.preFlightError = '';
+  state.confirmed = false;
+  state.startError = '';
+
+  const prevActive = state.activeDrive;
+  state.activeDrive = null;
+  const drives = state.scanResult?.drives || [];
+  if (prevActive && !drives.some((d) => d.DiskNumber === state.selectedDiskNumber)) {
+    const fallback = drives.find((d) => d.Identity?.Serial === prevActive.Identity?.Serial && d.Identity?.UniqueID === prevActive.Identity?.UniqueID) || drives[0];
+    state.selectedDiskNumber = fallback ? fallback.DiskNumber : null;
+  }
+
+  state.screen = 'method';
+  render();
+
   const api = appApi();
   if (api) {
     try {
@@ -1053,17 +1127,11 @@ async function cancelPreFlight() {
       // Ignore error when releasing or returning to method view.
     }
   }
-  state.preFlight = null;
-  state.preFlightError = '';
-  state.confirmed = false;
-  state.startError = '';
-  state.screen = 'method';
-  render();
 }
 
 async function startWipe() {
   const api = appApi();
-  const drive = state.preFlight?.drive?.Identity?.Model ? state.preFlight.drive : selectedDrive();
+  const drive = state.activeDrive || (state.preFlight?.drive?.Identity?.Model ? state.preFlight.drive : selectedDrive());
   if (!api || !drive || !canStartWipe(state.preFlight, state.confirmed) || state.wipeStarting) {
     return;
   }
@@ -1074,6 +1142,7 @@ async function startWipe() {
   state.wipeCancelPrompt = false;
   state.wipeCancelling = false;
   state.wipeCancelError = '';
+  state.closeBlockedNotice = '';
   state.progress = createInitialProgress(drive, state.selectedMethod);
   render();
 
@@ -1085,6 +1154,8 @@ async function startWipe() {
   } catch (err) {
     state.startError = errorMessage(err);
     state.progress = null;
+    state.preFlight = invalidatePreFlight(state.preFlight);
+    state.confirmed = false;
   } finally {
     state.wipeStarting = false;
     render();
@@ -1103,6 +1174,7 @@ async function confirmCancelWipe() {
   try {
     await api.CancelWipe();
     state.wipeCancelPrompt = false;
+    state.closeBlockedNotice = '';
   } catch (err) {
     state.wipeCancelError = errorMessage(err);
   } finally {
@@ -1118,15 +1190,16 @@ async function copyReport() {
   }
   try {
     await api.CopyReport();
+    clearCopyTimer();
     state.copiedRecently = true;
     state.reportNotice = 'Copied report to clipboard.';
     state.reportNoticeKind = 'success';
-    if (copyTimerId) {
-      clearTimeout(copyTimerId);
-    }
     copyTimerId = setTimeout(() => {
+      copyTimerId = null;
       state.copiedRecently = false;
-      render();
+      if (state.screen === 'report') {
+        render();
+      }
     }, 2500);
   } catch (err) {
     state.reportNotice = `Copy failed: ${errorMessage(err)}`;
@@ -1201,7 +1274,10 @@ function wireEvents() {
         if (isRailLocked()) break;
         const disk = Number(target.dataset.disk);
         if (Number.isFinite(disk)) {
+          clearCopyTimer();
+          preFlightReqId += 1;
           state.selectedDiskNumber = disk;
+          state.activeDrive = null;
           state.screen = 'target';
           state.selectedMethod = '';
           state.preFlight = null;
@@ -1215,6 +1291,7 @@ function wireEvents() {
       case 'to-method': {
         const drive = selectedDrive();
         if (!drive) break;
+        clearCopyTimer();
         state.selectedMethod = defaultMethodForDrive(drive);
         state.screen = 'method';
         render();
@@ -1230,6 +1307,8 @@ function wireEvents() {
         break;
       }
       case 'back-to-target':
+        clearCopyTimer();
+        state.activeDrive = null;
         state.screen = 'target';
         render();
         break;
@@ -1248,26 +1327,31 @@ function wireEvents() {
         break;
       case 'dismiss-cancel-wipe':
         state.wipeCancelPrompt = false;
+        state.closeBlockedNotice = '';
         render();
         break;
       case 'confirm-cancel-wipe':
         await confirmCancelWipe();
         break;
       case 'view-report':
+        clearCopyTimer();
         state.reportNotice = '';
         state.reportNoticeKind = '';
-        state.copiedRecently = false;
         state.screen = 'report';
         render();
         break;
       case 'back-to-result':
+        clearCopyTimer();
         state.screen = 'result';
         render();
         break;
       case 'done-result':
+        clearCopyTimer();
         state.lastPayload = null;
         state.progress = null;
         state.preFlight = null;
+        state.activeDrive = null;
+        state.closeBlockedNotice = '';
         state.confirmed = false;
         state.selectedMethod = '';
         state.screen = 'target';
@@ -1311,18 +1395,41 @@ function wireWailsEvents() {
       return;
     }
     state.progress = progress;
+    if (state.screen === 'wipe' && updateWipeScreenInPlace()) {
+      return;
+    }
     render();
+  });
+
+  rt.EventsOn('wipe:close-blocked', (payload) => {
+    if (state.screen !== 'wipe' && !state.wipeStarting) {
+      return;
+    }
+    const cancelAllowed = Boolean(payload?.cancelAllowed) && state.selectedMethod !== 'native_sanitize';
+    if (cancelAllowed) {
+      state.closeBlockedNotice = payload?.message || 'Close blocked while a wipe is running. Cancel the wipe first or wait for completion.';
+      state.wipeCancelPrompt = true;
+    } else {
+      state.closeBlockedNotice = payload?.message || 'Device-native sanitize cannot be interrupted or closed once submitted to drive firmware. Wait for firmware completion.';
+      state.wipeCancelPrompt = false;
+    }
+    if (state.screen === 'wipe') {
+      render();
+    }
   });
 
   rt.EventsOn('wipe:complete', (payload) => {
     if (state.screen !== 'wipe' && !state.wipeStarting) {
       return;
     }
+    clearCopyTimer();
     state.lastPayload = payload;
     state.wipeStarting = false;
     state.wipeCancelPrompt = false;
     state.wipeCancelling = false;
     state.wipeCancelError = '';
+    state.closeBlockedNotice = '';
+    state.activeDrive = null;
     state.preFlight = null;
     state.confirmed = false;
     state.screen = 'result';

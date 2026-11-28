@@ -3,6 +3,7 @@ package wipeengine
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -729,6 +730,24 @@ func TestRunNativeSanitize_NVMeAndSATAAndNoFallbackOnError(t *testing.T) {
 				len(disk.reinitCalls), len(disk.writeCalls))
 		}
 	})
+
+	t.Run("empty_eligibility_rejected_with_zero_ioctl_calls", func(t *testing.T) {
+		drive := sampleNVMeDrive(discovery.SanitizeBlockErase)
+		drive.Eligibility = ""
+		disk := newFakeRawDisk(1048576, 512, 0x00)
+
+		res := RunNativeSanitize(context.Background(), drive, disk, nil)
+		if res.Outcome != OutcomeFailed {
+			t.Fatalf("Outcome = %q, want %q", res.Outcome, OutcomeFailed)
+		}
+		if !strings.Contains(strings.ToLower(res.ErrMessage), "eligibility") {
+			t.Fatalf("ErrMessage = %q, expected eligibility rejection", res.ErrMessage)
+		}
+		if len(disk.reinitCalls) != 0 || len(disk.writeCalls) != 0 {
+			t.Fatalf("expected 0 IOCTL and 0 write calls on empty eligibility, got reinit=%d write=%d",
+				len(disk.reinitCalls), len(disk.writeCalls))
+		}
+	})
 }
 
 func TestWindowsBufferAllocatorAndIOCTLConstants(t *testing.T) {
@@ -840,5 +859,50 @@ func TestVerifyOpenedHandleIdentity(t *testing.T) {
 	}
 	if err := verifyOpenedHandleIdentity("NVMe Samsung SSD 990 PRO", "", discovery.BusNVMe, 1000204886016, []string{"DEADBEEF00000000"}, uidExpected, `\\.\PHYSICALDRIVE2`); err == nil {
 		t.Fatalf("expected UniqueID mismatch error")
+	}
+}
+
+func TestStorageDeviceIDPropertyAndVPD83AssociationFiltering(t *testing.T) {
+	if storageDeviceIDProperty != 2 {
+		t.Fatalf("storageDeviceIDProperty = %d, want 2 (StorageDeviceIdProperty)", storageDeviceIDProperty)
+	}
+
+	buildIdent := func(codeSet uint32, idType uint32, assoc uint32, payload []byte) []byte {
+		recLen := 16 + len(payload)
+		if rem := recLen % 4; rem != 0 {
+			recLen += 4 - rem
+		}
+		rec := make([]byte, recLen)
+		binary.LittleEndian.PutUint32(rec[0:4], codeSet)
+		binary.LittleEndian.PutUint32(rec[4:8], idType)
+		binary.LittleEndian.PutUint16(rec[8:10], uint16(len(payload)))
+		binary.LittleEndian.PutUint16(rec[10:12], uint16(recLen))
+		binary.LittleEndian.PutUint32(rec[12:16], assoc)
+		copy(rec[16:], payload)
+		return rec
+	}
+
+	portIdent := buildIdent(1, 3, 1, []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}) // StorageIdAssocPort -> skip
+	targetIdent := buildIdent(2, 8, 2, []byte("iqn.2026-01.target.port"))                    // StorageIdAssocTarget -> skip
+	devIdent := buildIdent(1, 3, 0, []byte{0x50, 0x01, 0x4E, 0xE2, 0x65, 0x43, 0x21, 0x00})  // StorageIdAssocDevice -> keep
+	devASCII := buildIdent(2, 8, 0, []byte("eui.002538B511B01234\x00"))                      // StorageIdAssocDevice -> keep
+
+	body := append(append(append(portIdent, targetIdent...), devIdent...), devASCII...)
+	desc := make([]byte, 12+len(body))
+	binary.LittleEndian.PutUint32(desc[0:4], 1)
+	binary.LittleEndian.PutUint32(desc[4:8], uint32(len(desc)))
+	binary.LittleEndian.PutUint32(desc[8:12], 4)
+	copy(desc[12:], body)
+
+	got := discovery.ParseStorageDeviceIDDescriptor(desc)
+	joined := strings.Join(got, ",")
+	if strings.Contains(joined, "1122334455667788") || strings.Contains(joined, "iqn.2026-01.target.port") {
+		t.Fatalf("non-device Association identifiers must be filtered out, got %v", got)
+	}
+	if !discovery.MatchesAnyUniqueID("naa.50014EE265432100", got) {
+		t.Fatalf("expected device NAA identifier in %v", got)
+	}
+	if !discovery.MatchesAnyUniqueID("eui.002538B511B01234", got) {
+		t.Fatalf("expected device ASCII EUI identifier in %v", got)
 	}
 }

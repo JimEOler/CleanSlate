@@ -390,6 +390,20 @@ func (r *fakeRuntimeBridge) ProgressEvents() []wipeengine.WipeProgress {
 	return out
 }
 
+func (r *fakeRuntimeBridge) CloseBlockedEvents() []WipeCloseBlockedPayload {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []WipeCloseBlockedPayload
+	for _, ev := range r.events {
+		if ev.name == EventWipeCloseBlocked {
+			if p, ok := ev.data.(WipeCloseBlockedPayload); ok {
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
 type testAllocator struct{}
 
 func (testAllocator) Alloc(size int) ([]byte, func(), error) {
@@ -1509,4 +1523,107 @@ func TestApp_ShutdownRacesWithStartWipeDuringAuthorizeAndOpen(t *testing.T) {
 		t.Fatalf("expected no wipe:complete event when wipe never started, got %+v", ev)
 	default:
 	}
+}
+
+func TestApp_BeforeCloseEmitsCloseBlockedDuringActiveWipe(t *testing.T) {
+	t.Run("hdd_overwrite_emits_cancel_allowed_true", func(t *testing.T) {
+		hdd := sampleHDDDrive()
+		raw := newFakeRawDisk(4096, 512)
+		entered := make(chan struct{})
+		proceed := make(chan struct{})
+		var once sync.Once
+		raw.writeHook = func(_ int64, _ []byte) {
+			once.Do(func() {
+				close(entered)
+				<-proceed
+			})
+		}
+
+		app, _, _, _, _, rt := newTestFixture(hdd, raw)
+		if app.BeforeClose(context.Background()) {
+			t.Fatalf("BeforeClose should allow close when idle")
+		}
+		if len(rt.CloseBlockedEvents()) != 0 {
+			t.Fatalf("expected 0 close-blocked events when idle")
+		}
+
+		if _, err := app.ScanDrives(); err != nil {
+			t.Fatalf("ScanDrives: %v", err)
+		}
+		if _, err := app.RunSafetyChecks(hdd.DiskNumber, wipeengine.MethodLevel1); err != nil {
+			t.Fatalf("RunSafetyChecks: %v", err)
+		}
+		if err := app.StartWipe(StartWipeRequest{
+			DiskNumber:              hdd.DiskNumber,
+			Method:                  wipeengine.MethodLevel1,
+			ConfirmModel:            hdd.Identity.Model,
+			ConfirmCapacityBytes:    hdd.Identity.CapacityBytes,
+			ConfirmSerialOrUniqueID: hdd.Identity.Serial,
+			Confirmed:               true,
+		}); err != nil {
+			t.Fatalf("StartWipe: %v", err)
+		}
+
+		<-entered
+		if !app.BeforeClose(context.Background()) {
+			t.Fatalf("BeforeClose must return true (block close) while overwrite wipe is running")
+		}
+		events := rt.CloseBlockedEvents()
+		if len(events) != 1 {
+			t.Fatalf("expected 1 wipe:close-blocked event, got %d", len(events))
+		}
+		if events[0].Method != wipeengine.MethodLevel1 || !events[0].CancelAllowed || events[0].Message == "" {
+			t.Fatalf("unexpected close-blocked payload: %+v", events[0])
+		}
+
+		close(proceed)
+		<-rt.completeCh
+		if app.BeforeClose(context.Background()) {
+			t.Fatalf("BeforeClose must return false after wipe completes")
+		}
+	})
+
+	t.Run("native_sanitize_emits_cancel_allowed_false", func(t *testing.T) {
+		nvme := sampleNVMeDrive()
+		raw := newFakeRawDisk(8192, 512)
+		entered := make(chan struct{})
+		proceed := make(chan struct{})
+		raw.sanitizeHook = func() {
+			close(entered)
+			<-proceed
+		}
+
+		app, _, _, _, _, rt := newTestFixture(nvme, raw)
+		if _, err := app.ScanDrives(); err != nil {
+			t.Fatalf("ScanDrives: %v", err)
+		}
+		if _, err := app.RunSafetyChecks(nvme.DiskNumber, wipeengine.MethodNativeSanitize); err != nil {
+			t.Fatalf("RunSafetyChecks: %v", err)
+		}
+		if err := app.StartWipe(StartWipeRequest{
+			DiskNumber:              nvme.DiskNumber,
+			Method:                  wipeengine.MethodNativeSanitize,
+			ConfirmModel:            nvme.Identity.Model,
+			ConfirmCapacityBytes:    nvme.Identity.CapacityBytes,
+			ConfirmSerialOrUniqueID: nvme.Identity.Serial,
+			Confirmed:               true,
+		}); err != nil {
+			t.Fatalf("StartWipe: %v", err)
+		}
+
+		<-entered
+		if !app.BeforeClose(context.Background()) {
+			t.Fatalf("BeforeClose must return true while native sanitize is running")
+		}
+		events := rt.CloseBlockedEvents()
+		if len(events) != 1 {
+			t.Fatalf("expected 1 wipe:close-blocked event, got %d", len(events))
+		}
+		if events[0].Method != wipeengine.MethodNativeSanitize || events[0].CancelAllowed || events[0].Message == "" {
+			t.Fatalf("unexpected sanitize close-blocked payload: %+v", events[0])
+		}
+
+		close(proceed)
+		<-rt.completeCh
+	})
 }

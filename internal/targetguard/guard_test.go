@@ -664,6 +664,15 @@ func TestRunPreFlight_FailsAtEachEarlierCheckWithoutLocking(t *testing.T) {
 		if len(volAPI.openCalls) != 0 {
 			t.Fatalf("volumes must not be opened when check 4 fails")
 		}
+		if res.ResolvedDrive.Eligibility != discovery.Protected {
+			t.Fatalf("ResolvedDrive.Eligibility = %q, want %q on check 4 failure", res.ResolvedDrive.Eligibility, discovery.Protected)
+		}
+		if !strings.HasPrefix(res.ResolvedDrive.StatusLabel, "Protected") {
+			t.Fatalf("ResolvedDrive.StatusLabel = %q, want Protected prefix", res.ResolvedDrive.StatusLabel)
+		}
+		if !strings.Contains(strings.ToLower(strings.Join(res.ResolvedDrive.BlockReasons, "; ")), "pagefile") {
+			t.Fatalf("ResolvedDrive.BlockReasons = %v, want pagefile reason", res.ResolvedDrive.BlockReasons)
+		}
 	})
 
 	t.Run("unique_id_only_and_vendor_prefixed_model", func(t *testing.T) {
@@ -698,6 +707,85 @@ func TestRunPreFlight_FailsAtEachEarlierCheckWithoutLocking(t *testing.T) {
 			t.Fatalf("RunPreFlight on UniqueID-only NVMe failed: res=%+v err=%v", res, err)
 		}
 		_ = res.Lease.Release()
+	})
+
+	t.Run("unique_id_only_via_vpd83_unique_ids_passes_and_mismatch_fails", func(t *testing.T) {
+		uidDrive := discovery.DriveInfo{
+			DiskNumber: 2,
+			DevicePath: `\\.\PHYSICALDRIVE2`,
+			Identity: discovery.StableIdentity{
+				UniqueID:      "naa.50014EE265432100",
+				Model:         "Crucial SSD",
+				CapacityBytes: 500107862016,
+				Bus:           discovery.BusSATA,
+				Media:         discovery.MediaSSD,
+			},
+			NativeSanitizeSupported: true,
+			NativeSanitizeMethod:    discovery.SanitizeSATADefault,
+			Eligibility:             discovery.EligibleNativeSanitize,
+			StatusLabel:             "Eligible · native sanitize",
+		}
+
+		// Probe reports IOCTLSerial == "" and UniqueID == "" with VPD 0x83 hex in UniqueIDs.
+		probeMatch := discovery.RawDiskProbe{
+			DiskNumber:         2,
+			DevicePath:         uidDrive.DevicePath,
+			Model:              "Crucial SSD",
+			IOCTLSerial:        "",
+			UniqueID:           "",
+			UniqueIDs:          []string{"50014EE265432100"},
+			IOCTLCapacityBytes: 500107862016,
+			Bus:                discovery.BusSATA,
+		}
+
+		authPass := NewAuthorizer(
+			&fakeDiskProber{
+				drives: []discovery.DriveInfo{uidDrive},
+				probes: map[string]discovery.RawDiskProbe{uidDrive.DevicePath: probeMatch},
+			},
+			&fakeTopologySource{},
+			volumecontrol.NewManager(&fakeVolumeAPI{}),
+			&fakeHandleOpener{},
+		)
+		resPass, err := authPass.RunPreFlight(context.Background(), uidDrive)
+		if err != nil || !resPass.Passed {
+			t.Fatalf("RunPreFlight with VPD83 UniqueIDs should pass, got res=%+v err=%v", resPass, err)
+		}
+		_ = resPass.Lease.Release()
+
+		// Mismatched VPD 0x83 UniqueIDs must fail Check #3.
+		probeMismatch := probeMatch
+		probeMismatch.UniqueIDs = []string{"DEADBEEF00000000"}
+		authFail := NewAuthorizer(
+			&fakeDiskProber{
+				drives: []discovery.DriveInfo{uidDrive},
+				probes: map[string]discovery.RawDiskProbe{uidDrive.DevicePath: probeMismatch},
+			},
+			&fakeTopologySource{},
+			volumecontrol.NewManager(&fakeVolumeAPI{}),
+			&fakeHandleOpener{},
+		)
+		resFail, err := authFail.RunPreFlight(context.Background(), uidDrive)
+		if err != nil || resFail.Passed || resFail.Checks[2].Passed {
+			t.Fatalf("expected Check #3 failure on UniqueIDs mismatch, got res=%+v err=%v", resFail, err)
+		}
+
+		// Neither serial nor unique ID must fail closed at Check #3.
+		probeEmpty := probeMatch
+		probeEmpty.UniqueIDs = nil
+		authEmpty := NewAuthorizer(
+			&fakeDiskProber{
+				drives: []discovery.DriveInfo{uidDrive},
+				probes: map[string]discovery.RawDiskProbe{uidDrive.DevicePath: probeEmpty},
+			},
+			&fakeTopologySource{},
+			volumecontrol.NewManager(&fakeVolumeAPI{}),
+			&fakeHandleOpener{},
+		)
+		resEmpty, err := authEmpty.RunPreFlight(context.Background(), uidDrive)
+		if err != nil || resEmpty.Passed || resEmpty.Checks[2].Passed {
+			t.Fatalf("expected Check #3 failure when probe has no serial or unique ID, got res=%+v err=%v", resEmpty, err)
+		}
 	})
 }
 

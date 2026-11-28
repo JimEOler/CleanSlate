@@ -1,6 +1,7 @@
 package discovery
 
 import (
+	"encoding/binary"
 	"strings"
 	"testing"
 )
@@ -480,5 +481,164 @@ func TestStringsFromVariantValues(t *testing.T) {
 	got := stringsFromVariantValues(values)
 	if len(got) != 2 || got[0] != `C:\` || got[1] != `\\?\Volume{11111111-1111-1111-1111-111111111111}\` {
 		t.Fatalf("stringsFromVariantValues = %v, want 2 path strings", got)
+	}
+}
+
+func TestBuildDriveInfo_BusRAIDBlockedFailClosed(t *testing.T) {
+	probe := RawDiskProbe{
+		DiskNumber:         8,
+		DevicePath:         `\\.\PHYSICALDRIVE8`,
+		Model:              "AMD-RAID Array",
+		WMISerial:          "RAID-0001",
+		IOCTLSerial:        "RAID-0001",
+		WMICapacityBytes:   2000398934016,
+		IOCTLCapacityBytes: 2000398934016,
+		LogicalSectorBytes: 512,
+		Bus:                BusRAID,
+		WMIMediaType:       3,
+	}
+
+	got := BuildDriveInfo(probe)
+	if got.Eligibility != Blocked {
+		t.Fatalf("BusRAID Eligibility = %q, want %q", got.Eligibility, Blocked)
+	}
+	if !strings.HasPrefix(got.StatusLabel, "Blocked") {
+		t.Fatalf("BusRAID StatusLabel = %q, want Blocked prefix", got.StatusLabel)
+	}
+	joined := strings.Join(got.BlockReasons, "; ")
+	if !strings.Contains(joined, "RAID array whose underlying physical members cannot be safely resolved") {
+		t.Fatalf("BusRAID BlockReasons = %v, expected explicit RAID reason", got.BlockReasons)
+	}
+}
+
+func TestParseStorageDeviceIDDescriptor_FiltersNonDeviceAssociations(t *testing.T) {
+	makeRec := func(codeSet uint32, idType uint32, assoc uint32, payload []byte) []byte {
+		recLen := 16 + len(payload)
+		if rem := recLen % 4; rem != 0 {
+			recLen += 4 - rem
+		}
+		buf := make([]byte, recLen)
+		binary.LittleEndian.PutUint32(buf[0:4], codeSet)
+		binary.LittleEndian.PutUint32(buf[4:8], idType)
+		binary.LittleEndian.PutUint16(buf[8:10], uint16(len(payload)))
+		binary.LittleEndian.PutUint16(buf[10:12], uint16(recLen))
+		binary.LittleEndian.PutUint32(buf[12:16], assoc)
+		copy(buf[16:], payload)
+		return buf
+	}
+
+	recs := [][]byte{
+		makeRec(1, 3, 1, []byte{0xAA, 0xBB, 0xCC, 0xDD, 0x01, 0x02, 0x03, 0x04}), // Port -> skip
+		makeRec(2, 8, 2, []byte("target-port-id")),                               // Target -> skip
+		makeRec(1, 3, 0, []byte{0x50, 0x01, 0x4E, 0xE2, 0x65, 0x43, 0x21, 0x00}), // Device NAA -> keep
+		makeRec(3, 8, 0, []byte("eui.002538B511B01234\x00")),                     // Device UTF-8 -> keep
+		makeRec(1, 2, 0, make([]byte, 8)),                                        // All zero -> skip
+	}
+	var body []byte
+	for _, r := range recs {
+		body = append(body, r...)
+	}
+	desc := make([]byte, 12+len(body))
+	binary.LittleEndian.PutUint32(desc[0:4], 1)
+	binary.LittleEndian.PutUint32(desc[4:8], uint32(len(desc)))
+	binary.LittleEndian.PutUint32(desc[8:12], uint32(len(recs)))
+	copy(desc[12:], body)
+
+	ids := ParseStorageDeviceIDDescriptor(desc)
+	if len(ids) != 3 {
+		t.Fatalf("ParseStorageDeviceIDDescriptor = %v (len=%d), want 3 IDs (hex NAA + UTF8 EUI + EUI hex)", ids, len(ids))
+	}
+	if ids[0] != "50014EE265432100" {
+		t.Fatalf("ids[0] = %q, want 50014EE265432100", ids[0])
+	}
+	if ids[1] != "eui.002538B511B01234" {
+		t.Fatalf("ids[1] = %q, want eui.002538B511B01234", ids[1])
+	}
+	if !MatchesAnyUniqueID("naa.50014ee2-6543-2100", ids) {
+		t.Fatalf("MatchesAnyUniqueID should match normalized NAA token")
+	}
+}
+
+func TestParsePartitionAccessPathsAndVolumeSummary_DirectoryMountPoints(t *testing.T) {
+	volumesByPath := map[string]wmiVolumeRecord{
+		`\\?\VOLUME{22222222-2222-2222-2222-222222222222}`: {
+			GUID:       `\\?\Volume{22222222-2222-2222-2222-222222222222}\`,
+			MountPoint: "",
+			Label:      "MountedData",
+			FileSystem: "NTFS",
+			SizeBytes:  1024 * 1024 * 1024,
+		},
+	}
+	volumesByLetter := map[string]wmiVolumeRecord{
+		`C:\`: {
+			GUID:       `\\?\Volume{11111111-1111-1111-1111-111111111111}\`,
+			MountPoint: `C:\`,
+			Label:      "SystemOS",
+			FileSystem: "NTFS",
+			SizeBytes:  500 * 1024 * 1024 * 1024,
+		},
+		`D:\`: {
+			GUID:       `\\?\Volume{33333333-3333-3333-3333-333333333333}\`,
+			MountPoint: `D:\`,
+			Label:      "ScratchHDD",
+			FileSystem: "NTFS",
+			SizeBytes:  2000 * 1024 * 1024 * 1024,
+		},
+	}
+
+	letterDir, mountDir, guidDir := parsePartitionAccessPaths("", []string{
+		`C:\mnt\data\`,
+		`\\?\Volume{22222222-2222-2222-2222-222222222222}\`,
+	})
+	if letterDir != "" || mountDir != `C:\mnt\data\` || guidDir != `\\?\Volume{22222222-2222-2222-2222-222222222222}\` {
+		t.Fatalf("parsePartitionAccessPaths(C:\\mnt\\data\\) = (%q, %q, %q)", letterDir, mountDir, guidDir)
+	}
+
+	dirVol := buildPartitionVolumeSummary(
+		1, "", []string{`C:\mnt\data\`, `\\?\Volume{22222222-2222-2222-2222-222222222222}\`},
+		"", 0, false, false, false, 1024, volumesByPath, volumesByLetter,
+	)
+	if dirVol.MountPoint != `C:\mnt\data\` {
+		t.Fatalf("directory mount point truncated or overwritten: got %q, want C:\\mnt\\data\\", dirVol.MountPoint)
+	}
+	if dirVol.Label != "MountedData" {
+		t.Fatalf("directory mount matched wrong volume (e.g. C:\\): Label=%q, want MountedData", dirVol.Label)
+	}
+
+	// Ensure unmapped directory mount point never falls back to volumesByLetter["C:\\"].
+	unmappedDirVol := buildPartitionVolumeSummary(
+		1, "", []string{`C:\mnt\data\`},
+		"", 0, false, false, false, 2048, volumesByPath, volumesByLetter,
+	)
+	if unmappedDirVol.MountPoint != `C:\mnt\data\` || unmappedDirVol.Label != "" {
+		t.Fatalf("unmapped C:\\mnt\\data\\ must not match C:\\ volume: got %+v", unmappedDirVol)
+	}
+
+	// Root drive letter D:\ still extracts root letter and resolves volumesByLetter["D:\\"].
+	letterRoot, mountRoot, _ := parsePartitionAccessPaths("", []string{`d:\`})
+	if letterRoot != `D:\` || mountRoot != `D:\` {
+		t.Fatalf("parsePartitionAccessPaths(d:\\) = (%q, %q), want (D:\\, D:\\)", letterRoot, mountRoot)
+	}
+	rootVol := buildPartitionVolumeSummary(
+		1, "", []string{`d:\`},
+		"", 0, false, false, false, 4096, volumesByPath, volumesByLetter,
+	)
+	if rootVol.MountPoint != `D:\` || rootVol.Label != "ScratchHDD" {
+		t.Fatalf("root D:\\ volume summary = %+v, want MountPoint=D:\\ Label=ScratchHDD", rootVol)
+	}
+}
+
+func TestClassifyCOMInitCode_32BitHRESULTComparison(t *testing.T) {
+	signExtendedRPC := uintptr(0xFFFFFFFF80010106)
+	uninit, ok := classifyCOMInitCode(signExtendedRPC)
+	if !ok || uninit {
+		t.Fatalf("classifyCOMInitCode(0xFFFFFFFF80010106) = (%v, %v), want (false, true)", uninit, ok)
+	}
+	uninitSFalse, okSFalse := classifyCOMInitCode(uintptr(0x00000001))
+	if !okSFalse || !uninitSFalse {
+		t.Fatalf("classifyCOMInitCode(S_FALSE) = (%v, %v), want (true, true)", uninitSFalse, okSFalse)
+	}
+	if _, okFail := classifyCOMInitCode(uintptr(0xFFFFFFFF80004005)); okFail {
+		t.Fatalf("classifyCOMInitCode(E_FAIL) should return ok=false")
 	}
 }
