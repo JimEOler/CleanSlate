@@ -1,0 +1,6 @@
+# Build artifacts
+build/bin/
+*.exe
+*.syso
+*.log
+.superpowers/
