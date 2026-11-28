@@ -21,9 +21,9 @@ const (
 	// WDK CTL_CODE(DeviceType, Function, Method, Access):
 	// ((DeviceType) << 16) | ((Access) << 14) | ((Function) << 2) | (Method)
 
-	// IOCTL_STORAGE_REINITIALIZE_MEDIA = CTL_CODE(IOCTL_STORAGE_BASE=0x2D, 0x0590, METHOD_BUFFERED=0, FILE_READ_ACCESS|FILE_WRITE_ACCESS=3)
-	// = (0x2D << 16) | (3 << 14) | (0x0590 << 2) | 0 = 0x002DD640
-	ioctlStorageReinitializeMedia uint32 = (0x2D << 16) | (3 << 14) | (0x0590 << 2) | 0
+	// IOCTL_STORAGE_REINITIALIZE_MEDIA = CTL_CODE(IOCTL_STORAGE_BASE=0x2D, 0x0590, METHOD_BUFFERED=0, FILE_WRITE_ACCESS=2)
+	// = (0x2D << 16) | (2 << 14) | (0x0590 << 2) | 0 = 0x002D9640
+	ioctlStorageReinitializeMedia uint32 = (0x2D << 16) | (2 << 14) | (0x0590 << 2) | 0
 
 	// FSCTL_ALLOW_EXTENDED_DASD_IO = CTL_CODE(FILE_DEVICE_FILE_SYSTEM=0x09, 32, METHOD_NEITHER=3, FILE_ANY_ACCESS=0)
 	// = (0x09 << 16) | (0 << 14) | (32 << 2) | 3 = 0x00090083

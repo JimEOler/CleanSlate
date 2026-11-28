@@ -142,6 +142,14 @@ func (a *trackingAllocator) Alloc(size int) ([]byte, func(), error) {
 	}, nil
 }
 
+type failingAllocator struct {
+	err error
+}
+
+func (a failingAllocator) Alloc(_ int) ([]byte, func(), error) {
+	return nil, nil, a.err
+}
+
 type deterministicRandReader struct {
 	offset uint64
 }
@@ -445,6 +453,32 @@ func TestRunOverwrite_RejectsMisalignedCapacityAndNonHDD(t *testing.T) {
 			t.Fatalf("ErrMessage = %q, want entropy error", res.ErrMessage)
 		}
 	})
+
+	t.Run("post_size_read_prevalidation_failures_report_zero_verified_lbas", func(t *testing.T) {
+		const wantScope = "No host-addressable LBAs verified (pre-flight validation failed)."
+
+		diskAlloc := newFakeRawDisk(1048576, 512, 0xAA)
+		driveAlloc := sampleHDDDrive(1048576, 512)
+		resAlloc := RunOverwrite(context.Background(), driveAlloc, diskAlloc, MethodLevel1, OverwriteOptions{
+			Allocator: failingAllocator{err: errors.New("virtualalloc denied")},
+		}, nil)
+		if resAlloc.Outcome != OutcomeFailed || len(diskAlloc.writeCalls) != 0 {
+			t.Fatalf("expected OutcomeFailed with 0 writes on allocator error, got %+v", resAlloc)
+		}
+		if resAlloc.VerificationScope != wantScope {
+			t.Fatalf("allocator fail VerificationScope = %q, want %q", resAlloc.VerificationScope, wantScope)
+		}
+
+		diskMismatch := newFakeRawDisk(1048576, 512, 0xAA)
+		driveMismatch := sampleHDDDrive(2097152, 512)
+		resMismatch := RunOverwrite(context.Background(), driveMismatch, diskMismatch, MethodLevel1, OverwriteOptions{}, nil)
+		if resMismatch.Outcome != OutcomeFailed || len(diskMismatch.writeCalls) != 0 {
+			t.Fatalf("expected OutcomeFailed with 0 writes on capacity mismatch, got %+v", resMismatch)
+		}
+		if resMismatch.VerificationScope != wantScope {
+			t.Fatalf("capacity mismatch VerificationScope = %q, want %q", resMismatch.VerificationScope, wantScope)
+		}
+	})
 }
 
 func TestRunOverwrite_ReadBackMismatchStopsImmediatelyWithExactLBA(t *testing.T) {
@@ -698,8 +732,8 @@ func TestRunNativeSanitize_NVMeAndSATAAndNoFallbackOnError(t *testing.T) {
 }
 
 func TestWindowsBufferAllocatorAndIOCTLConstants(t *testing.T) {
-	if ioctlStorageReinitializeMedia != 0x002DD640 {
-		t.Fatalf("ioctlStorageReinitializeMedia = 0x%08X, want 0x002DD640", ioctlStorageReinitializeMedia)
+	if ioctlStorageReinitializeMedia != 0x002D9640 {
+		t.Fatalf("ioctlStorageReinitializeMedia = 0x%08X, want 0x002D9640", ioctlStorageReinitializeMedia)
 	}
 	if fsctlAllowExtendedDasdIO != 0x00090083 {
 		t.Fatalf("fsctlAllowExtendedDasdIO = 0x%08X, want 0x00090083", fsctlAllowExtendedDasdIO)

@@ -61,7 +61,7 @@ func RunOverwrite(
 
 	templates, chunkSize, sizeBytes, sectorBytes, err := validateOverwriteInputs(drive, disk, method, opts.ChunkSize)
 	if err != nil {
-		return preValidationFailedResult(method, startedAt, nowFn(), sizeBytes, sectorBytes, err)
+		return preValidationFailedResult(method, startedAt, nowFn(), err)
 	}
 
 	allocator := opts.Allocator
@@ -89,7 +89,7 @@ func RunOverwrite(
 
 	writeBuf, releaseWrite, err := allocator.Alloc(chunkSize)
 	if err != nil {
-		return preValidationFailedResult(method, startedAt, nowFn(), sizeBytes, sectorBytes, fmt.Errorf("allocate write buffer: %w", err))
+		return preValidationFailedResult(method, startedAt, nowFn(), fmt.Errorf("allocate write buffer: %w", err))
 	}
 	defer func() {
 		if releaseWrite != nil {
@@ -97,13 +97,13 @@ func RunOverwrite(
 		}
 	}()
 	if len(writeBuf) < chunkSize {
-		return preValidationFailedResult(method, startedAt, nowFn(), sizeBytes, sectorBytes, fmt.Errorf("write buffer length %d < chunk size %d", len(writeBuf), chunkSize))
+		return preValidationFailedResult(method, startedAt, nowFn(), fmt.Errorf("write buffer length %d < chunk size %d", len(writeBuf), chunkSize))
 	}
 	writeBuf = writeBuf[:chunkSize]
 
 	verifyBuf, releaseVerify, err := allocator.Alloc(chunkSize)
 	if err != nil {
-		return preValidationFailedResult(method, startedAt, nowFn(), sizeBytes, sectorBytes, fmt.Errorf("allocate verify buffer: %w", err))
+		return preValidationFailedResult(method, startedAt, nowFn(), fmt.Errorf("allocate verify buffer: %w", err))
 	}
 	defer func() {
 		if releaseVerify != nil {
@@ -111,7 +111,7 @@ func RunOverwrite(
 		}
 	}()
 	if len(verifyBuf) < chunkSize {
-		return preValidationFailedResult(method, startedAt, nowFn(), sizeBytes, sectorBytes, fmt.Errorf("verify buffer length %d < chunk size %d", len(verifyBuf), chunkSize))
+		return preValidationFailedResult(method, startedAt, nowFn(), fmt.Errorf("verify buffer length %d < chunk size %d", len(verifyBuf), chunkSize))
 	}
 	verifyBuf = verifyBuf[:chunkSize]
 
@@ -307,14 +307,8 @@ func preValidationFailedResult(
 	method WipeMethod,
 	startedAt time.Time,
 	endedAt time.Time,
-	sizeBytes uint64,
-	sectorBytes uint32,
 	err error,
 ) WipeResult {
-	scope := "No host-addressable LBAs verified (pre-flight validation failed)."
-	if sizeBytes > 0 && sectorBytes > 0 && sizeBytes%uint64(sectorBytes) == 0 {
-		scope = formatOverwriteVerificationScope(sizeBytes, sectorBytes)
-	}
 	return WipeResult{
 		Method:            method,
 		Outcome:           OutcomeFailed,
@@ -323,7 +317,7 @@ func preValidationFailedResult(
 		StartedAt:         startedAt,
 		EndedAt:           endedAt,
 		ErrMessage:        err.Error(),
-		VerificationScope: scope,
+		VerificationScope: "No host-addressable LBAs verified (pre-flight validation failed).",
 	}
 }
 
