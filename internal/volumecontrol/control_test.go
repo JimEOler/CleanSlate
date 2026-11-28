@@ -3,11 +3,19 @@ package volumecontrol
 import (
 	"errors"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"cleanslate/internal/systemguard"
 )
+
+func newFastTestManager(api VolumeAPI) *Manager {
+	mgr := NewManager(api)
+	mgr.sleepFn = func(time.Duration) {}
+	return mgr
+}
 
 type fakeVolumeHandle struct {
 	guid        string
@@ -48,11 +56,12 @@ func (h *fakeVolumeHandle) Close() error {
 }
 
 type fakeVolumeAPI struct {
-	extents   []systemguard.VolumeExtent
-	listErr   error
-	handles   map[string]*fakeVolumeHandle
-	openErrs  map[string]error
-	openCalls []string
+	extents      []systemguard.VolumeExtent
+	listErr      error
+	handles      map[string]*fakeVolumeHandle
+	handleQueues map[string][]*fakeVolumeHandle
+	openErrs     map[string]error
+	openCalls    []string
 }
 
 func (a *fakeVolumeAPI) ListVolumeExtents() ([]systemguard.VolumeExtent, error) {
@@ -66,6 +75,11 @@ func (a *fakeVolumeAPI) OpenVolumeRW(guid string) (VolumeHandle, error) {
 	a.openCalls = append(a.openCalls, guid)
 	if err := a.openErrs[guid]; err != nil {
 		return nil, err
+	}
+	if q := a.handleQueues[guid]; len(q) > 0 {
+		h := q[0]
+		a.handleQueues[guid] = q[1:]
+		return h, nil
 	}
 	h, ok := a.handles[guid]
 	if !ok {
@@ -97,7 +111,7 @@ func TestLockAndDismount_SuccessSequence(t *testing.T) {
 		},
 	}
 
-	mgr := NewManager(api)
+	mgr := newFastTestManager(api)
 	lease, err := mgr.LockAndDismount(1)
 	if err != nil {
 		t.Fatalf("LockAndDismount(1) unexpected error: %v", err)
@@ -116,7 +130,8 @@ func TestLockAndDismount_SuccessSequence(t *testing.T) {
 		t.Fatalf("disk 0 volume should not be touched, got ops: %v", hOther.ops)
 	}
 
-	wantPreReleaseOps := []string{"Lock", "Dismount", "Lock"}
+	// Fast path must Lock once, Dismount once, and NEVER call Lock twice on the same already-locked handle.
+	wantPreReleaseOps := []string{"Lock", "Dismount"}
 	if !reflect.DeepEqual(h1.ops, wantPreReleaseOps) {
 		t.Fatalf("h1 ops before Release = %v, want %v", h1.ops, wantPreReleaseOps)
 	}
@@ -145,9 +160,14 @@ func TestLockAndDismount_RollsBackAlreadyLockedVolumesOnSecondFailure(t *testing
 	vol2GUID := `\\?\Volume{22222222-2222-2222-2222-222222222222}\`
 
 	h1 := &fakeVolumeHandle{guid: vol1GUID}
-	h2 := &fakeVolumeHandle{
+	busyErr := errors.New("FSCTL_LOCK_VOLUME: Access is denied")
+	h2First := &fakeVolumeHandle{
 		guid:     vol2GUID,
-		lockErrs: []error{errors.New("access denied: volume in use")},
+		lockErrs: []error{busyErr, busyErr, busyErr},
+	}
+	h2Second := &fakeVolumeHandle{
+		guid:     vol2GUID,
+		lockErrs: []error{busyErr, busyErr, busyErr},
 	}
 
 	api := &fakeVolumeAPI{
@@ -157,14 +177,19 @@ func TestLockAndDismount_RollsBackAlreadyLockedVolumesOnSecondFailure(t *testing
 		},
 		handles: map[string]*fakeVolumeHandle{
 			vol1GUID: h1,
-			vol2GUID: h2,
+		},
+		handleQueues: map[string][]*fakeVolumeHandle{
+			vol2GUID: {h2First, h2Second},
 		},
 	}
 
-	mgr := NewManager(api)
+	mgr := newFastTestManager(api)
 	lease, err := mgr.LockAndDismount(1)
 	if err == nil {
-		t.Fatalf("LockAndDismount(1) expected error when second volume lock fails, got nil")
+		t.Fatalf("LockAndDismount(1) expected error when second volume stays busy after forced dismount, got nil")
+	}
+	if !strings.Contains(err.Error(), "File Explorer") {
+		t.Fatalf("expected actionable user guidance in error, got: %v", err)
 	}
 	if lease != nil {
 		t.Fatalf("LockAndDismount(1) returned non-nil lease on failure: %+v", lease)
@@ -172,30 +197,66 @@ func TestLockAndDismount_RollsBackAlreadyLockedVolumesOnSecondFailure(t *testing
 	if h1.closeCalls != 1 {
 		t.Fatalf("Volume 1 Close() call count = %d, want 1 (must roll back already locked handle)", h1.closeCalls)
 	}
-	if h2.closeCalls != 1 {
-		t.Fatalf("Volume 2 Close() call count = %d, want 1 (must close opened handle on Lock failure)", h2.closeCalls)
+	if h2First.closeCalls != 1 || h2Second.closeCalls != 1 {
+		t.Fatalf("Volume 2 Close() call counts = (%d, %d), want (1, 1)", h2First.closeCalls, h2Second.closeCalls)
 	}
 
-	t.Run("rolls_back_on_second_lock_after_dismount", func(t *testing.T) {
+	t.Run("recovers_busy_volume_via_forced_dismount_then_fresh_lock", func(t *testing.T) {
 		hv1 := &fakeVolumeHandle{guid: vol1GUID}
-		hv2 := &fakeVolumeHandle{
+		hv2Busy := &fakeVolumeHandle{
 			guid:     vol2GUID,
-			lockErrs: []error{nil, errors.New("re-lock failed after dismount")},
+			lockErrs: []error{busyErr, busyErr, busyErr},
 		}
+		hv2Fresh := &fakeVolumeHandle{guid: vol2GUID}
 		api2 := &fakeVolumeAPI{
 			extents: api.extents,
 			handles: map[string]*fakeVolumeHandle{
 				vol1GUID: hv1,
-				vol2GUID: hv2,
+			},
+			handleQueues: map[string][]*fakeVolumeHandle{
+				vol2GUID: {hv2Busy, hv2Fresh},
 			},
 		}
-		lease2, err2 := NewManager(api2).LockAndDismount(1)
-		if err2 == nil || lease2 != nil {
-			t.Fatalf("expected error and nil lease on second Lock() failure, got (%+v, %v)", lease2, err2)
+		lease2, err2 := newFastTestManager(api2).LockAndDismount(1)
+		if err2 != nil || lease2 == nil {
+			t.Fatalf("expected recovery success after forced dismount, got (%+v, %v)", lease2, err2)
 		}
-		if hv1.closeCalls != 1 || hv2.closeCalls != 1 {
-			t.Fatalf("closeCalls = (%d, %d), want (1, 1)", hv1.closeCalls, hv2.closeCalls)
+		wantBusyOps := []string{"Lock", "Lock", "Lock", "Dismount", "Close"}
+		if !reflect.DeepEqual(hv2Busy.ops, wantBusyOps) {
+			t.Fatalf("hv2Busy ops = %v, want %v", hv2Busy.ops, wantBusyOps)
 		}
+		wantFreshOps := []string{"Lock", "Dismount"}
+		if !reflect.DeepEqual(hv2Fresh.ops, wantFreshOps) {
+			t.Fatalf("hv2Fresh ops = %v, want %v", hv2Fresh.ops, wantFreshOps)
+		}
+		if err := lease2.Release(); err != nil {
+			t.Fatalf("Release() error: %v", err)
+		}
+		if hv1.closeCalls != 1 || hv2Fresh.closeCalls != 1 {
+			t.Fatalf("closeCalls after Release = (%d, %d), want (1, 1)", hv1.closeCalls, hv2Fresh.closeCalls)
+		}
+	})
+
+	t.Run("recovers_transient_busy_volume_on_lock_retry", func(t *testing.T) {
+		hv1 := &fakeVolumeHandle{
+			guid:     vol1GUID,
+			lockErrs: []error{busyErr, nil},
+		}
+		api3 := &fakeVolumeAPI{
+			extents: []systemguard.VolumeExtent{
+				{VolumeGUID: vol1GUID, MountPoint: `D:\`, DiskNumbers: []uint32{1}},
+			},
+			handles: map[string]*fakeVolumeHandle{vol1GUID: hv1},
+		}
+		lease3, err3 := newFastTestManager(api3).LockAndDismount(1)
+		if err3 != nil || lease3 == nil {
+			t.Fatalf("expected retry success, got (%+v, %v)", lease3, err3)
+		}
+		wantOps := []string{"Lock", "Lock", "Dismount"}
+		if !reflect.DeepEqual(hv1.ops, wantOps) {
+			t.Fatalf("hv1 ops = %v, want %v", hv1.ops, wantOps)
+		}
+		_ = lease3.Release()
 	})
 }
 

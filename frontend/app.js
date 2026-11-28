@@ -17,6 +17,7 @@ import {
   formatThroughput,
   formatVolumeDisplayName,
   getRemovableFlashNotice,
+  getVolumeLockGuidance,
   invalidatePreFlight,
   reconcileScanSelection,
   sameStableIdentity,
@@ -574,6 +575,18 @@ function renderConfirmScreen(drive) {
 
   const confirmDrive = pf?.drive?.Identity?.Model ? pf.drive : drive;
   const summary = buildConfirmationSummary(confirmDrive, state.selectedMethod);
+  const lockGuidance = getVolumeLockGuidance(pf, state.preFlightError, state.startError, confirmDrive);
+  const lockGuidanceHtml = lockGuidance
+    ? `
+      <div class="notice" style="margin-top:8px">
+        <div class="notice-title">${escapeHtml(lockGuidance.title)}</div>
+        <div>${escapeHtml(lockGuidance.intro)}</div>
+        <ul class="notice-reasons">
+          ${lockGuidance.steps.map((s) => `<li>${escapeHtml(s)}</li>`).join('')}
+        </ul>
+      </div>
+    `
+    : '';
 
   let actionBoxHtml = '';
   if (state.startError) {
@@ -582,6 +595,7 @@ function renderConfirmScreen(drive) {
         <div class="notice-title">Wipe refused</div>
         <div>${escapeHtml(state.startError)} Re-run safety checks before trying again.</div>
       </div>
+      ${lockGuidanceHtml}
     `;
   } else if (state.preFlightError || !passed) {
     const errDetail = state.preFlightError || pf?.error || 'One or more safety checks failed. Volume locks were released.';
@@ -590,6 +604,7 @@ function renderConfirmScreen(drive) {
         <div class="notice-title">Safety checks failed — wipe blocked</div>
         <div>${escapeHtml(errDetail)}</div>
       </div>
+      ${lockGuidanceHtml}
     `;
   } else {
     actionBoxHtml = `

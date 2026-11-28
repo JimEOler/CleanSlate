@@ -515,6 +515,34 @@ export function invalidatePreFlight(preFlight) {
   };
 }
 
+export function getVolumeLockGuidance(preFlight, preFlightError, startError, drive) {
+  const checks = Array.isArray(preFlight?.checks) ? preFlight.checks : [];
+  const lockCheckFailed = checks.some(
+    (c) => !c.Passed && /lock|dismount/i.test(`${c.Name || ''} ${c.Error || ''} ${c.Detail || ''}`)
+  );
+  const combinedErr = `${preFlightError || ''} ${preFlight?.error || ''} ${startError || ''}`;
+  const mentionsLock = /FSCTL_LOCK_VOLUME|FSCTL_DISMOUNT_VOLUME|volume .* is in use|lock volume/i.test(combinedErr);
+  if (!lockCheckFailed && !mentionsLock) {
+    return null;
+  }
+
+  const volumes = Array.isArray(drive?.Volumes) ? drive.Volumes : [];
+  const mounts = volumes
+    .map((v) => String(v.MountPoint || '').trim())
+    .filter(Boolean);
+  const targetLabel = mounts.length > 0 ? mounts.join(', ') : 'this drive';
+
+  return {
+    title: 'How to clear a volume lock error',
+    intro: `Windows or another app currently has an open handle on ${targetLabel}.`,
+    steps: [
+      `Close any File Explorer windows, command prompts, or apps viewing files on ${targetLabel}.`,
+      'Wait a few seconds if Windows Security (antivirus) or Search Indexing just scanned the drive.',
+      'Click Re-run Safety Checks below to lock and dismount the volume again.',
+    ],
+  };
+}
+
 export function summarizePasses(res) {
   if (!res) {
     return '';

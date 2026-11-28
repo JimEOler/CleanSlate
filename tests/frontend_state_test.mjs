@@ -19,6 +19,7 @@ import {
   buildResultFacts,
   formatBusMediaShort,
   getRemovableFlashNotice,
+  getVolumeLockGuidance,
 } from '../frontend/state.js';
 
 const eligibleHDD = {
@@ -454,4 +455,22 @@ test('getRemovableFlashNotice and buildConfirmationSummary surface flash wear-le
   assert.match(summary.flashWarningText, /spare blocks/i);
   assert.equal(summary.request.method, 'level1');
   assert.equal(summary.request.confirmSerialOrUniqueId, '047902743090');
+});
+
+test('getVolumeLockGuidance returns actionable steps on FSCTL_LOCK_VOLUME failures and null otherwise', () => {
+  const driveWithD = { ...eligibleUSBFlash, Volumes: [{ MountPoint: 'D:\\' }] };
+  const failedLockPF = {
+    passed: false,
+    checks: [
+      { Name: 'Drives re-enumerated', Passed: true },
+      { Name: 'Target volumes locked and dismounted', Passed: false, Error: 'FSCTL_LOCK_VOLUME: Access is denied' },
+    ],
+  };
+  const g = getVolumeLockGuidance(failedLockPF, '', '', driveWithD);
+  assert.ok(g, 'expected guidance when lock check fails');
+  assert.match(g.intro, /D:\\/);
+  assert.equal(g.steps.length, 3);
+  assert.match(g.steps[0], /File Explorer/i);
+
+  assert.equal(getVolumeLockGuidance({ passed: true, checks: makePassingChecks() }, '', '', driveWithD), null);
 });
