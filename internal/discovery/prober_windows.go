@@ -1152,10 +1152,23 @@ func wmiGetStringArray(item *ole.IDispatch, prop string) []string {
 		return nil
 	}
 	arr := v.ToArray()
-	if arr == nil {
+	if arr == nil || arr.Array == nil {
 		return nil
 	}
-	return arr.ToStringArray()
+	return stringsFromVariantValues(arr.ToValueArray())
+}
+
+func stringsFromVariantValues(values []any) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(values))
+	for _, raw := range values {
+		if s, ok := raw.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func wmiGetBool(item *ole.IDispatch, prop string) (bool, bool) {

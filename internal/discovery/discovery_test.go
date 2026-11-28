@@ -466,3 +466,19 @@ func TestBuildDriveInfo_CapacityConflictBlocked(t *testing.T) {
 		}
 	})
 }
+
+func TestStringsFromVariantValues(t *testing.T) {
+	if got := stringsFromVariantValues(nil); got != nil {
+		t.Fatalf("stringsFromVariantValues(nil) = %v, want nil", got)
+	}
+	values := []any{
+		`C:\`,
+		42,
+		nil,
+		`\\?\Volume{11111111-1111-1111-1111-111111111111}\`,
+	}
+	got := stringsFromVariantValues(values)
+	if len(got) != 2 || got[0] != `C:\` || got[1] != `\\?\Volume{11111111-1111-1111-1111-111111111111}\` {
+		t.Fatalf("stringsFromVariantValues = %v, want 2 path strings", got)
+	}
+}
