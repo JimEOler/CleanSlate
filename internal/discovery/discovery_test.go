@@ -642,3 +642,101 @@ func TestClassifyCOMInitCode_32BitHRESULTComparison(t *testing.T) {
 		t.Fatalf("classifyCOMInitCode(E_FAIL) should return ok=false")
 	}
 }
+
+func TestBuildDriveInfo_RemovableUSBFlashThumbDrive(t *testing.T) {
+	// Reproduces exact live Windows 11 Disk 1 8 GB USB thumb drive hardware probe.
+	probe := RawDiskProbe{
+		DiskNumber:          1,
+		DevicePath:          `\\.\PHYSICALDRIVE1`,
+		Model:               "Generic Physical Disk",
+		WMISerial:           "047902743090",
+		IOCTLSerial:         "047902743090",
+		UniqueID:            `USBSTOR\DISK&VEN_&PROD_&REV_PMAP\0707395F1B7F4924&0:YellowBox`,
+		WMICapacityBytes:    8011120640,
+		IOCTLCapacityBytes:  8011120640,
+		LogicalSectorBytes:  512,
+		PhysicalSectorBytes: 512,
+		Bus:                 BusUSB,
+		WMIMediaType:        0, // Unspecified
+		SpindleSpeed:        0,
+		RemovableMedia:      true,
+		PnPDeviceID:         `USBSTOR\DISK&VEN_&PROD_&REV_PMAP\0707395F1B7F4924&0`,
+	}
+
+	got := BuildDriveInfo(probe)
+
+	if got.Identity.Media != MediaRemovableFlash {
+		t.Fatalf("Identity.Media = %q, want %q", got.Identity.Media, MediaRemovableFlash)
+	}
+	if got.Identity.Bus != BusUSB {
+		t.Fatalf("Identity.Bus = %q, want %q", got.Identity.Bus, BusUSB)
+	}
+	if got.Eligibility != EligibleOverwrite {
+		t.Fatalf("Eligibility = %q, want %q (block reasons: %v)", got.Eligibility, EligibleOverwrite, got.BlockReasons)
+	}
+	if got.StatusLabel != "Eligible · overwrite (USB flash)" {
+		t.Fatalf("StatusLabel = %q, want %q", got.StatusLabel, "Eligible · overwrite (USB flash)")
+	}
+	if !got.IsUSB || !got.IsRemovable {
+		t.Fatalf("expected IsUSB=true and IsRemovable=true, got IsUSB=%v IsRemovable=%v", got.IsUSB, got.IsRemovable)
+	}
+	if got.NativeSanitizeSupported || got.NativeSanitizeMethod != SanitizeNone {
+		t.Fatalf("expected NativeSanitizeSupported=false and SanitizeNone, got %v / %q", got.NativeSanitizeSupported, got.NativeSanitizeMethod)
+	}
+	const wantNote = "Removable USB flash drives do not expose ATA/NVMe firmware sanitize. Host overwrite is available, though wear-leveled/spare flash blocks outside host-visible LBAs cannot be independently verified."
+	if got.NativeSanitizeNote != wantNote {
+		t.Fatalf("NativeSanitizeNote = %q, want %q", got.NativeSanitizeNote, wantNote)
+	}
+	if len(got.BlockReasons) != 0 {
+		t.Fatalf("BlockReasons = %v, want empty", got.BlockReasons)
+	}
+
+	// Removable USB thumb drive with NO serial AND NO unique ID MUST still stay Blocked.
+	noID := probe
+	noID.WMISerial = ""
+	noID.IOCTLSerial = ""
+	noID.UniqueID = ""
+	gotNoID := BuildDriveInfo(noID)
+	if gotNoID.Identity.Media != MediaRemovableFlash {
+		t.Fatalf("noID Identity.Media = %q, want %q", gotNoID.Identity.Media, MediaRemovableFlash)
+	}
+	if gotNoID.Eligibility != Blocked {
+		t.Fatalf("removable USB thumb drive without serial/unique ID got Eligibility=%q, want %q", gotNoID.Eligibility, Blocked)
+	}
+	joined := strings.ToLower(strings.Join(gotNoID.BlockReasons, "; "))
+	if !strings.Contains(joined, "serial") || !strings.Contains(joined, "unique id") {
+		t.Fatalf("BlockReasons %v should explain missing serial/unique ID", gotNoID.BlockReasons)
+	}
+}
+
+func TestMergeWMIAndIOCTL_PropagatesRemovableMedia(t *testing.T) {
+	wmiOnly := mergeWMIAndIOCTL(
+		&wmiDiskRecord{DiskNumber: 1, Bus: BusUSB, RemovableMedia: true},
+		`\\.\PHYSICALDRIVE1`,
+		RawDiskProbe{},
+		false,
+	)
+	if !wmiOnly.RemovableMedia {
+		t.Fatalf("expected RemovableMedia=true from WMI record")
+	}
+
+	ioctlOnly := mergeWMIAndIOCTL(
+		&wmiDiskRecord{DiskNumber: 1, Bus: BusUSB, RemovableMedia: false},
+		`\\.\PHYSICALDRIVE1`,
+		RawDiskProbe{RemovableMedia: true, Bus: BusUSB},
+		true,
+	)
+	if !ioctlOnly.RemovableMedia {
+		t.Fatalf("expected RemovableMedia=true propagated from IOCTL probe")
+	}
+
+	fixedBridge := mergeWMIAndIOCTL(
+		&wmiDiskRecord{DiskNumber: 1, Bus: BusUSB, RemovableMedia: false},
+		`\\.\PHYSICALDRIVE1`,
+		RawDiskProbe{RemovableMedia: false, Bus: BusUSB},
+		true,
+	)
+	if fixedBridge.RemovableMedia {
+		t.Fatalf("expected RemovableMedia=false for fixed USB bridge")
+	}
+}

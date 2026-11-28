@@ -149,6 +149,7 @@ type wmiDiskRecord struct {
 	PhysicalSectorBytes uint32
 	Bus                 BusType
 	WMIMediaType        uint16
+	RemovableMedia      bool
 	SpindleSpeed        uint32
 	PnPDeviceID         string
 	IsReadOnly          bool
@@ -210,6 +211,7 @@ func mergeWMIAndIOCTL(wmiRec *wmiDiskRecord, devicePath string, ioctlProbe RawDi
 		PhysicalSectorBytes: wmiRec.PhysicalSectorBytes,
 		Bus:                 wmiRec.Bus,
 		WMIMediaType:        wmiRec.WMIMediaType,
+		RemovableMedia:      wmiRec.RemovableMedia,
 		SpindleSpeed:        wmiRec.SpindleSpeed,
 		PnPDeviceID:         wmiRec.PnPDeviceID,
 		IsReadOnly:          wmiRec.IsReadOnly,
@@ -227,6 +229,9 @@ func mergeWMIAndIOCTL(wmiRec *wmiDiskRecord, devicePath string, ioctlProbe RawDi
 	}
 	out.IOCTLCapacityBytes = ioctlProbe.IOCTLCapacityBytes
 	out.IncursSeekPenalty = ioctlProbe.IncursSeekPenalty
+	if ioctlProbe.RemovableMedia {
+		out.RemovableMedia = true
+	}
 	out.NVMeSanicap = ioctlProbe.NVMeSanicap
 	out.ATAWord217 = ioctlProbe.ATAWord217
 	out.ATAWord59 = ioctlProbe.ATAWord59
@@ -332,6 +337,7 @@ func probeDeviceHandle(handle windows.Handle, trimmedPath string) (RawDiskProbe,
 		LogicalSectorBytes:  logicalSector,
 		PhysicalSectorBytes: physicalSector,
 		Bus:                 devDesc.Bus,
+		RemovableMedia:      devDesc.RemovableMedia,
 		IncursSeekPenalty:   seekPenalty,
 		NVMeSanicap:         nvmeSanicap,
 		ATAWord217:          ataWord217,
@@ -390,9 +396,10 @@ func queryDriveGeometryEx(handle windows.Handle) (diskGeometryEx, error) {
 }
 
 type deviceDescriptorInfo struct {
-	Model  string
-	Serial string
-	Bus    BusType
+	Model          string
+	Serial         string
+	Bus            BusType
+	RemovableMedia bool
 }
 
 func queryStorageDeviceDescriptor(handle windows.Handle) (deviceDescriptorInfo, error) {
@@ -450,9 +457,10 @@ func queryStorageDeviceDescriptor(handle windows.Handle) (deviceDescriptorInfo, 
 	serial := readCString(buf[:validLen], hdr.SerialNumberOffset, headerSize)
 
 	return deviceDescriptorInfo{
-		Model:  combineVendorProduct(vendor, product),
-		Serial: serial,
-		Bus:    mapWindowsBusType(uint16(hdr.BusType)),
+		Model:          combineVendorProduct(vendor, product),
+		Serial:         serial,
+		Bus:            mapWindowsBusType(uint16(hdr.BusType)),
+		RemovableMedia: hdr.RemovableMedia != 0,
 	}, nil
 }
 
@@ -1004,7 +1012,7 @@ func collectWMIDisks(ctx context.Context) (map[uint32]*wmiDiskRecord, error) {
 		}
 
 		if err := execWMIQuery(ctx, cimv2Svc,
-			"SELECT Index, PNPDeviceID, Model, Size FROM Win32_DiskDrive",
+			"SELECT Index, PNPDeviceID, Model, Size, MediaType FROM Win32_DiskDrive",
 			func(item *ole.IDispatch) error {
 				idx, ok := wmiGetUint32(item, "Index")
 				if !ok {
@@ -1026,6 +1034,9 @@ func collectWMIDisks(ctx context.Context) (map[uint32]*wmiDiskRecord, error) {
 					if size, ok := wmiGetUint64(item, "Size"); ok && size > 0 {
 						rec.WMICapacityBytes = size
 					}
+				}
+				if mediaType, ok := wmiGetString(item, "MediaType"); ok && strings.Contains(strings.ToLower(mediaType), "removable") {
+					rec.RemovableMedia = true
 				}
 				return nil
 			}); err != nil {

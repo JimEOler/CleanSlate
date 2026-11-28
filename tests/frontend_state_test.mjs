@@ -17,6 +17,8 @@ import {
   reconcileScanSelection,
   invalidatePreFlight,
   buildResultFacts,
+  formatBusMediaShort,
+  getRemovableFlashNotice,
 } from '../frontend/state.js';
 
 const eligibleHDD = {
@@ -385,4 +387,71 @@ test('invalidatePreFlight clears stale green checkmarks and sets passed=false', 
   assert.deepEqual(invalidated.checks, []);
   assert.equal(invalidated.drive, eligibleHDD);
   assert.equal(canStartWipe(invalidated, true), false);
+});
+
+const eligibleUSBFlash = {
+  DiskNumber: 1,
+  DevicePath: '\\\\.\\PHYSICALDRIVE1',
+  Identity: {
+    Serial: '047902743090',
+    UniqueID: 'USBSTOR\\DISK&VEN_&PROD_&REV_PMAP\\0707395F1B7F4924&0:YellowBox',
+    Model: 'Generic Physical Disk',
+    CapacityBytes: 8011120640,
+    Bus: 'USB',
+    Media: 'Removable Flash',
+  },
+  LogicalSectorBytes: 512,
+  PhysicalSectorBytes: 512,
+  SpindleRPM: 0,
+  IsUSB: true,
+  IsRemovable: true,
+  USBBridge: '',
+  Volumes: null,
+  NativeSanitizeSupported: false,
+  NativeSanitizeMethod: '',
+  NativeSanitizeNote: 'Removable USB flash drives do not expose ATA/NVMe firmware sanitize. Host overwrite is available, though wear-leveled/spare flash blocks outside host-visible LBAs cannot be independently verified.',
+  Eligibility: 'eligible_overwrite',
+  StatusLabel: 'Eligible · overwrite (USB flash)',
+  BlockReasons: null,
+  ForeignOSPartitions: null,
+};
+
+test('deriveMethodCards enables level1 and level2 for Removable Flash with wear-leveling notice and disables native_sanitize', () => {
+  const cards = deriveMethodCards(eligibleUSBFlash);
+  assert.equal(cards.length, 3);
+
+  const l1 = cards.find((c) => c.id === 'level1');
+  const l2 = cards.find((c) => c.id === 'level2');
+  const ns = cards.find((c) => c.id === 'native_sanitize');
+
+  assert.equal(l1.enabled, true);
+  assert.equal(l1.passesText, '1 pass');
+  assert.match(l1.note, /wear-leveled/i);
+
+  assert.equal(l2.enabled, true);
+  assert.equal(l2.passesText, '3 passes');
+  assert.match(l2.note, /wear-leveled/i);
+
+  assert.equal(ns.enabled, false);
+  assert.equal(ns.passesText, 'Unavailable');
+  assert.equal(ns.disabledReason, 'Not available for removable USB flash drives. Use an overwrite level.');
+  assert.equal(defaultMethodForDrive(eligibleUSBFlash), 'level1');
+  assert.equal(formatBusMediaShort(eligibleUSBFlash), 'Removable Flash · USB');
+});
+
+test('getRemovableFlashNotice and buildConfirmationSummary surface flash wear-leveling warning', () => {
+  const notice = getRemovableFlashNotice(eligibleUSBFlash);
+  assert.ok(notice, 'expected non-null notice for Removable Flash');
+  assert.match(notice.title, /flash/i);
+  assert.match(notice.body, /wear-leveled/i);
+  assert.match(notice.body, /spare blocks/i);
+
+  assert.equal(getRemovableFlashNotice(eligibleHDD), null);
+  assert.equal(getRemovableFlashNotice(null), null);
+
+  const summary = buildConfirmationSummary(eligibleUSBFlash, 'level1');
+  assert.match(summary.flashWarningText, /wear-leveled/i);
+  assert.match(summary.flashWarningText, /spare blocks/i);
+  assert.equal(summary.request.method, 'level1');
+  assert.equal(summary.request.confirmSerialOrUniqueId, '047902743090');
 });

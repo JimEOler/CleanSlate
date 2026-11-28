@@ -510,6 +510,9 @@ func verifyRawProbeIdentity(probe discovery.RawDiskProbe, expected discovery.Sta
 	}
 	if expSer != "" {
 		if probeSer != "" {
+			// On Windows 11, MSFT_Disk.UniqueId for USB/SATA drives is often a synthetic
+			// string (such as USBSTOR\...) rather than a VPD Page 0x83 token, so a
+			// matching hardware serial is authoritative when both serials are present.
 			if !strings.EqualFold(probeSer, expSer) {
 				return fmt.Errorf("device %s serial %q does not match expected %q", devicePath, probeSer, expSer)
 			}
@@ -523,9 +526,6 @@ func verifyRawProbeIdentity(probe discovery.RawDiskProbe, expected discovery.Sta
 		if expUID == "" || !discovery.MatchesAnyUniqueID(expUID, probeUIDs) {
 			return fmt.Errorf("device %s unique ID %q does not match expected %q", devicePath, probeUID, expUID)
 		}
-	}
-	if expUID != "" && len(probeUIDs) > 0 && !discovery.MatchesAnyUniqueID(expUID, probeUIDs) {
-		return fmt.Errorf("device %s unique ID %q does not match expected %q", devicePath, probeUID, expUID)
 	}
 
 	if probeModel := strings.TrimSpace(probe.Model); probeModel != "" && strings.TrimSpace(expected.Model) != "" {

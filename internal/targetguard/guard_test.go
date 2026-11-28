@@ -1181,3 +1181,114 @@ func TestAuthorizeAndOpen_ReleasesExistingLeaseOnPostConfirmationErrors(t *testi
 		}
 	})
 }
+
+func TestRunPreFlight_SerialMatchAuthoritativeOverSyntheticWMIUniqueID(t *testing.T) {
+	usbFlash := discovery.DriveInfo{
+		DiskNumber: 1,
+		DevicePath: `\\.\PHYSICALDRIVE1`,
+		Identity: discovery.StableIdentity{
+			Serial:        "047902743090",
+			UniqueID:      `USBSTOR\DISK&VEN_&PROD_&REV_PMAP\0707395F1B7F4924&0:YellowBox`,
+			Model:         "Generic Physical Disk",
+			CapacityBytes: 8011120640,
+			Bus:           discovery.BusUSB,
+			Media:         discovery.MediaRemovableFlash,
+		},
+		LogicalSectorBytes:  512,
+		PhysicalSectorBytes: 512,
+		IsUSB:               true,
+		IsRemovable:         true,
+		Eligibility:         discovery.EligibleOverwrite,
+		StatusLabel:         "Eligible · overwrite (USB flash)",
+	}
+
+	t.Run("matching_ioctl_serial_passes_even_with_vpd83_unique_ids_vs_synthetic_wmi_uid", func(t *testing.T) {
+		probe := discovery.RawDiskProbe{
+			DiskNumber:         1,
+			DevicePath:         usbFlash.DevicePath,
+			Model:              "", // STORAGE_DEVICE_DESCRIPTOR blank vendor/product on Disk 1
+			IOCTLSerial:        "047902743090",
+			UniqueID:           "50014ee2deadbeef",
+			UniqueIDs:          []string{"50014ee2deadbeef"},
+			IOCTLCapacityBytes: 8011120640,
+			LogicalSectorBytes: 512,
+			Bus:                discovery.BusUSB,
+			RemovableMedia:     true,
+		}
+		auth := NewAuthorizer(
+			&fakeDiskProber{
+				drives: []discovery.DriveInfo{usbFlash},
+				probes: map[string]discovery.RawDiskProbe{usbFlash.DevicePath: probe},
+			},
+			&fakeTopologySource{},
+			volumecontrol.NewManager(&fakeVolumeAPI{}),
+			&fakeHandleOpener{},
+		)
+		res, err := auth.RunPreFlight(context.Background(), usbFlash)
+		if err != nil {
+			t.Fatalf("RunPreFlight unexpected error: %v", err)
+		}
+		if !res.Passed || !res.Checks[2].Passed {
+			t.Fatalf("expected Check #3 to pass when hardware serial matches despite synthetic WMI UniqueID vs VPD83 UniqueIDs, got %+v", res.Checks)
+		}
+		_ = res.Lease.Release()
+	})
+
+	t.Run("serial_mismatch_still_fails_closed", func(t *testing.T) {
+		probeBadSerial := discovery.RawDiskProbe{
+			DiskNumber:         1,
+			DevicePath:         usbFlash.DevicePath,
+			IOCTLSerial:        "999999999999",
+			UniqueID:           `USBSTOR\DISK&VEN_&PROD_&REV_PMAP\0707395F1B7F4924&0:YellowBox`,
+			UniqueIDs:          []string{"50014ee2deadbeef"},
+			IOCTLCapacityBytes: 8011120640,
+			LogicalSectorBytes: 512,
+			Bus:                discovery.BusUSB,
+			RemovableMedia:     true,
+		}
+		auth := NewAuthorizer(
+			&fakeDiskProber{
+				drives: []discovery.DriveInfo{usbFlash},
+				probes: map[string]discovery.RawDiskProbe{usbFlash.DevicePath: probeBadSerial},
+			},
+			&fakeTopologySource{},
+			volumecontrol.NewManager(&fakeVolumeAPI{}),
+			&fakeHandleOpener{},
+		)
+		res, err := auth.RunPreFlight(context.Background(), usbFlash)
+		if err != nil || res.Passed || res.Checks[2].Passed {
+			t.Fatalf("expected Check #3 failure on serial mismatch, got res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("unique_id_only_drive_still_fails_when_unique_id_mismatches", func(t *testing.T) {
+		uidOnly := usbFlash
+		uidOnly.Identity.Serial = ""
+		uidOnly.Identity.UniqueID = "naa.50014EE265432100"
+
+		probeMismatch := discovery.RawDiskProbe{
+			DiskNumber:         1,
+			DevicePath:         uidOnly.DevicePath,
+			IOCTLSerial:        "",
+			UniqueID:           "50014ee2deadbeef",
+			UniqueIDs:          []string{"50014ee2deadbeef"},
+			IOCTLCapacityBytes: 8011120640,
+			LogicalSectorBytes: 512,
+			Bus:                discovery.BusUSB,
+			RemovableMedia:     true,
+		}
+		auth := NewAuthorizer(
+			&fakeDiskProber{
+				drives: []discovery.DriveInfo{uidOnly},
+				probes: map[string]discovery.RawDiskProbe{uidOnly.DevicePath: probeMismatch},
+			},
+			&fakeTopologySource{},
+			volumecontrol.NewManager(&fakeVolumeAPI{}),
+			&fakeHandleOpener{},
+		)
+		res, err := auth.RunPreFlight(context.Background(), uidOnly)
+		if err != nil || res.Passed || res.Checks[2].Passed {
+			t.Fatalf("expected Check #3 failure when expected.Serial is empty and UniqueID mismatches, got res=%+v err=%v", res, err)
+		}
+	})
+}

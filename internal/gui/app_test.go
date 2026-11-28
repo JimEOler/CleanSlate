@@ -1627,3 +1627,85 @@ func TestApp_BeforeCloseEmitsCloseBlockedDuringActiveWipe(t *testing.T) {
 		<-rt.completeCh
 	})
 }
+
+func TestApp_RemovableUSBFlashAcceptsLevel1SafetyChecksAndStartWipe(t *testing.T) {
+	usbFlash := discovery.DriveInfo{
+		DiskNumber:          1,
+		DevicePath:          `\\.\PHYSICALDRIVE1`,
+		LogicalSectorBytes:  512,
+		PhysicalSectorBytes: 512,
+		IsUSB:               true,
+		IsRemovable:         true,
+		Identity: discovery.StableIdentity{
+			Model:         "Generic Physical Disk",
+			Serial:        "047902743090",
+			UniqueID:      `USBSTOR\DISK&VEN_&PROD_&REV_PMAP\0707395F1B7F4924&0:YellowBox`,
+			CapacityBytes: 4096,
+			Bus:           discovery.BusUSB,
+			Media:         discovery.MediaRemovableFlash,
+		},
+		Volumes: []discovery.VolumeSummary{
+			{
+				GUID:       `\\?\Volume{11111111-1111-1111-1111-111111111111}\`,
+				MountPoint: `E:\`,
+				Label:      "THUMB",
+				FileSystem: "FAT32",
+				SizeBytes:  4096,
+			},
+		},
+		Eligibility: discovery.EligibleOverwrite,
+		StatusLabel: "Eligible · overwrite (USB flash)",
+	}
+	raw := newFakeRawDisk(4096, 512)
+	app, _, _, _, _, rt := newTestFixture(usbFlash, raw)
+
+	if _, err := app.ScanDrives(); err != nil {
+		t.Fatalf("ScanDrives failed: %v", err)
+	}
+
+	// Native sanitize must still be rejected on MediaRemovableFlash.
+	if _, err := app.RunSafetyChecks(usbFlash.DiskNumber, wipeengine.MethodNativeSanitize); err == nil {
+		t.Fatalf("expected RunSafetyChecks to reject MethodNativeSanitize on MediaRemovableFlash")
+	}
+
+	// Both Level 2 and Level 1 overwrite must pass safety checks on MediaRemovableFlash.
+	preL2, err := app.RunSafetyChecks(usbFlash.DiskNumber, wipeengine.MethodLevel2)
+	if err != nil || !preL2.Passed {
+		t.Fatalf("RunSafetyChecks Level2 on MediaRemovableFlash failed: err=%v pre=%+v", err, preL2)
+	}
+	if err := app.CancelPreFlight(); err != nil {
+		t.Fatalf("CancelPreFlight failed: %v", err)
+	}
+
+	pre, err := app.RunSafetyChecks(usbFlash.DiskNumber, wipeengine.MethodLevel1)
+	if err != nil || !pre.Passed {
+		t.Fatalf("RunSafetyChecks Level1 on MediaRemovableFlash failed: err=%v pre=%+v", err, pre)
+	}
+
+	if err := app.StartWipe(StartWipeRequest{
+		DiskNumber:              usbFlash.DiskNumber,
+		Method:                  wipeengine.MethodLevel1,
+		ConfirmModel:            usbFlash.Identity.Model,
+		ConfirmCapacityBytes:    usbFlash.Identity.CapacityBytes,
+		ConfirmSerialOrUniqueID: usbFlash.Identity.DisplaySerial(),
+		Confirmed:               true,
+	}); err != nil {
+		t.Fatalf("StartWipe Level1 on MediaRemovableFlash failed: %v", err)
+	}
+
+	var payload WipeCompletePayload
+	select {
+	case payload = <-rt.completeCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for wipe:complete")
+	}
+	if payload.Result.Outcome != wipeengine.OutcomeCompleted {
+		t.Fatalf("expected completed outcome, got %+v", payload.Result)
+	}
+	if !strings.Contains(payload.Report.PlainText, "USB, removable / Removable Flash") {
+		t.Fatalf("expected Bus / media 'USB, removable / Removable Flash' in report:\n%s", payload.Report.PlainText)
+	}
+	if !strings.Contains(payload.Report.PlainText, "Removable flash wear leveling, spare blocks, and remapped areas") {
+		t.Fatalf("expected removable flash wear-leveling caveat in report:\n%s", payload.Report.PlainText)
+	}
+}

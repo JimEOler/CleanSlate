@@ -127,7 +127,7 @@ func RunOverwrite(
 		totalWorkBytes: uint64(len(templates)) * sizeBytes,
 	}
 
-	verificationScope := formatOverwriteVerificationScope(sizeBytes, sectorBytes)
+	verificationScope := formatOverwriteVerificationScope(drive.Identity.Media, sizeBytes, sectorBytes)
 	var lastVerifiedOffset uint64
 
 	for passIdx, tpl := range templates {
@@ -259,8 +259,8 @@ func validateOverwriteInputs(
 		return nil, 0, 0, 0, fmt.Errorf("invalid overwrite method %q", method)
 	}
 
-	if drive.Identity.Media != discovery.MediaHDD {
-		return nil, 0, 0, 0, fmt.Errorf("overwrite is only permitted for positively identified HDD media (got %q)", drive.Identity.Media)
+	if drive.Identity.Media != discovery.MediaHDD && drive.Identity.Media != discovery.MediaRemovableFlash {
+		return nil, 0, 0, 0, fmt.Errorf("overwrite is only permitted for positively identified HDD or removable USB flash media (got %q)", drive.Identity.Media)
 	}
 	if drive.Eligibility != discovery.EligibleOverwrite {
 		return nil, 0, 0, 0, fmt.Errorf("drive eligibility %q does not permit overwrite", drive.Eligibility)
@@ -537,11 +537,17 @@ func nonNegativeDuration(d time.Duration) time.Duration {
 	return d
 }
 
-func formatOverwriteVerificationScope(sizeBytes uint64, sectorBytes uint32) string {
+func formatOverwriteVerificationScope(media discovery.MediaType, sizeBytes uint64, sectorBytes uint32) string {
 	totalSectors := sizeBytes / uint64(sectorBytes)
 	maxLBA := uint64(0)
 	if totalSectors > 0 {
 		maxLBA = totalSectors - 1
+	}
+	if media == discovery.MediaRemovableFlash {
+		return fmt.Sprintf(
+			"Host-addressable area, LBA 0 to %s. Removable flash wear leveling, spare blocks, and remapped areas are not accessible to host overwrite and were not verified.",
+			formatUintComma(maxLBA),
+		)
 	}
 	return fmt.Sprintf(
 		"Host-addressable area, LBA 0 to %s. Remapped sectors and host-protected areas are not accessible to the tool and were not verified.",

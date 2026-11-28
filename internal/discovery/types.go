@@ -11,11 +11,12 @@ import (
 type MediaType string
 
 const (
-	MediaHDD     MediaType = "HDD"
-	MediaSSD     MediaType = "SSD"
-	MediaNVMe    MediaType = "NVMe"
-	MediaSCM     MediaType = "SCM"
-	MediaUnknown MediaType = "Unknown"
+	MediaHDD            MediaType = "HDD"
+	MediaSSD            MediaType = "SSD"
+	MediaNVMe           MediaType = "NVMe"
+	MediaSCM            MediaType = "SCM"
+	MediaRemovableFlash MediaType = "Removable Flash"
+	MediaUnknown        MediaType = "Unknown"
 )
 
 // BusType represents the storage transport bus reported by Windows.
@@ -148,6 +149,7 @@ type DriveInfo struct {
 	PhysicalSectorBytes     uint32
 	SpindleRPM              uint32
 	IsUSB                   bool
+	IsRemovable             bool
 	USBBridge               string
 	Volumes                 []VolumeSummary
 	NativeSanitizeSupported bool
@@ -174,6 +176,7 @@ type RawDiskProbe struct {
 	PhysicalSectorBytes uint32
 	Bus                 BusType
 	WMIMediaType        uint16
+	RemovableMedia      bool
 	SpindleSpeed        uint32
 	IncursSeekPenalty   *bool
 	PnPDeviceID         string

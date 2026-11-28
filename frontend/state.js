@@ -158,6 +158,16 @@ export function methodDisplayTitle(method) {
   }
 }
 
+export function getRemovableFlashNotice(drive) {
+  if (drive?.Identity?.Media !== 'Removable Flash') {
+    return null;
+  }
+  return {
+    title: 'USB flash wear-leveling limitation',
+    body: 'Host overwrite writes and reads back all host-addressable LBAs, but wear-leveled blocks, spare blocks, and controller-remapped areas on removable flash media cannot be accessed or verified.',
+  };
+}
+
 export function deriveMethodCards(drive) {
   const media = drive?.Identity?.Media || 'Unknown';
   const eligibility = drive?.Eligibility || 'blocked';
@@ -165,7 +175,7 @@ export function deriveMethodCards(drive) {
   const blockReasons = Array.isArray(drive?.BlockReasons) ? drive.BlockReasons : [];
   const blockFallback = blockReasons[0] || 'This drive is not eligible for wiping.';
 
-  const overwriteEligible = Boolean(drive) && eligibility === 'eligible_overwrite' && media === 'HDD';
+  const overwriteEligible = Boolean(drive) && eligibility === 'eligible_overwrite' && (media === 'HDD' || media === 'Removable Flash');
   const sanitizeEligible = Boolean(drive) &&
     eligibility === 'eligible_native_sanitize' &&
     Boolean(drive?.NativeSanitizeSupported) &&
@@ -190,6 +200,8 @@ export function deriveMethodCards(drive) {
       sanitizeDisabledReason = 'No drive selected.';
     } else if (media === 'HDD') {
       sanitizeDisabledReason = 'Not available for this drive: magnetic HDD. Use an overwrite level.';
+    } else if (media === 'Removable Flash') {
+      sanitizeDisabledReason = 'Not available for removable USB flash drives. Use an overwrite level.';
     } else if (eligibility === 'protected') {
       sanitizeDisabledReason = blockFallback;
     } else if (drive?.NativeSanitizeNote) {
@@ -198,6 +210,10 @@ export function deriveMethodCards(drive) {
       sanitizeDisabledReason = blockFallback;
     }
   }
+
+  const flashOverwriteNote = overwriteEligible && media === 'Removable Flash'
+    ? 'Host-addressable LBAs only: wear-leveled and spare flash blocks outside host-visible LBAs cannot be accessed or verified.'
+    : '';
 
   const l1Seconds = estimateOverwriteSeconds(capacityBytes, 1);
   const l2Seconds = estimateOverwriteSeconds(capacityBytes, 3);
@@ -209,7 +225,7 @@ export function deriveMethodCards(drive) {
       description: 'One pass of 0x00 across the addressable area, with full read-back comparison.',
       passesText: overwriteEligible ? '1 pass' : 'Unavailable',
       etaText: overwriteEligible ? formatApproxDuration(l1Seconds) : '',
-      note: '',
+      note: flashOverwriteNote,
       enabled: overwriteEligible,
       disabledReason: overwriteDisabledReason,
     },
@@ -219,7 +235,7 @@ export function deriveMethodCards(drive) {
       description: 'Pass 1: 0x00. Pass 2: 0xFF. Pass 3: random data. Each pass is read back and compared. This is a legacy profile. It is not a certification and is not required by current NIST guidance.',
       passesText: overwriteEligible ? '3 passes' : 'Unavailable',
       etaText: overwriteEligible ? formatApproxDuration(l2Seconds) : '',
-      note: '',
+      note: flashOverwriteNote,
       enabled: overwriteEligible,
       disabledReason: overwriteDisabledReason,
     },
@@ -304,6 +320,9 @@ export function buildConfirmationSummary(drive, method) {
     foreignWarningText = `Inactive/foreign OS partitions detected on this drive: ${foreignOSPartitions.join(', ')}. Confirm this retired OS drive is safe to erase.`;
   }
 
+  const flashNotice = getRemovableFlashNotice(drive);
+  const flashWarningText = flashNotice ? flashNotice.body : '';
+
   return {
     method,
     methodTitle,
@@ -315,6 +334,7 @@ export function buildConfirmationSummary(drive, method) {
     foreignOSPartitions,
     warningText: `${methodTitle} will destroy all data on this physical drive, ${volumeClause}`,
     foreignWarningText,
+    flashWarningText,
     checkboxLabel: `I confirm that ${model}, ${capacityText}, serial ${serialText} is the drive I intend to erase.`,
     request: {
       diskNumber: drive?.DiskNumber ?? 0,

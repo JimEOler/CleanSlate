@@ -220,6 +220,16 @@ func buildVerificationScopeLines(drive discovery.DriveInfo, res wipeengine.WipeR
 			} else {
 				scope = "Windows IOCTL_STORAGE_REINITIALIZE_MEDIA did not complete successfully; Microsoft does not guarantee data unrecoverability across all areas of the media."
 			}
+		} else if drive.Identity.Media == discovery.MediaRemovableFlash {
+			if drive.LogicalSectorBytes > 0 && drive.Identity.CapacityBytes >= uint64(drive.LogicalSectorBytes) {
+				maxLBA := (drive.Identity.CapacityBytes / uint64(drive.LogicalSectorBytes)) - 1
+				scope = fmt.Sprintf(
+					"Host-addressable area, LBA 0 to %s. Removable flash wear leveling, spare blocks, and remapped areas are not accessible to host overwrite and were not verified.",
+					formatUintComma(maxLBA),
+				)
+			} else {
+				scope = "Host-addressable LBA range not determinable. Removable flash wear leveling, spare blocks, and remapped areas are not accessible to host overwrite and were not verified."
+			}
 		} else if drive.LogicalSectorBytes > 0 && drive.Identity.CapacityBytes >= uint64(drive.LogicalSectorBytes) {
 			maxLBA := (drive.Identity.CapacityBytes / uint64(drive.LogicalSectorBytes)) - 1
 			scope = fmt.Sprintf(
@@ -237,6 +247,10 @@ func buildVerificationScopeLines(drive discovery.DriveInfo, res wipeengine.WipeR
 	if res.Method == wipeengine.MethodNativeSanitize {
 		if !strings.Contains(lower, "does not guarantee") {
 			lines = append(lines, "Microsoft notes IOCTL_STORAGE_REINITIALIZE_MEDIA does not guarantee data unrecoverability across all areas of the media.")
+		}
+	} else if drive.Identity.Media == discovery.MediaRemovableFlash {
+		if !strings.Contains(lower, "wear leveling") || !strings.Contains(lower, "spare blocks") || !strings.Contains(lower, "remapped") {
+			lines = append(lines, "Removable flash wear leveling, spare blocks, and remapped areas are not accessible to host overwrite and were not verified.")
 		}
 	} else {
 		if !strings.Contains(lower, "remapped") || !strings.Contains(lower, "host-protected") {
@@ -342,7 +356,9 @@ func formatProgress(res wipeengine.WipeResult, outcome string) string {
 func formatBusMedia(drive discovery.DriveInfo) string {
 	bus := valueOrDefault(string(drive.Identity.Bus), "Unknown")
 	location := "internal"
-	if drive.IsUSB || drive.Identity.Bus == discovery.BusUSB {
+	if drive.IsRemovable || drive.Identity.Media == discovery.MediaRemovableFlash {
+		location = "removable"
+	} else if drive.IsUSB || drive.Identity.Bus == discovery.BusUSB {
 		location = "external"
 	}
 	if drive.IsUSB && drive.Identity.Bus != "" && drive.Identity.Bus != discovery.BusUSB {

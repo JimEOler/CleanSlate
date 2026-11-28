@@ -436,6 +436,58 @@ func TestBuildReport_FailedAndInconclusiveAndNativeSanitize(t *testing.T) {
 		repOne := BuildReport(drive, resOne, host, "Clean Slate 1.0.0", stopped)
 		assertRowValue(t, repOne.Rows, "Progress reached", "45.0% (1 of 3 passes completed)")
 	})
+
+	t.Run("removable_usb_flash_formats_bus_media_and_preserves_wear_leveling_scope", func(t *testing.T) {
+		drive := discovery.DriveInfo{
+			DiskNumber: 1,
+			DevicePath: `\\.\PHYSICALDRIVE1`,
+			Identity: discovery.StableIdentity{
+				Model:         "Generic Physical Disk",
+				Serial:        "047902743090",
+				UniqueID:      `USBSTOR\DISK&VEN_&PROD_&REV_PMAP\0707395F1B7F4924&0:YellowBox`,
+				CapacityBytes: 8011120640,
+				Bus:           discovery.BusUSB,
+				Media:         discovery.MediaRemovableFlash,
+			},
+			IsUSB:              true,
+			IsRemovable:        true,
+			LogicalSectorBytes: 512,
+			Eligibility:        discovery.EligibleOverwrite,
+		}
+		res := wipeengine.WipeResult{
+			Method:    wipeengine.MethodLevel1,
+			Outcome:   wipeengine.OutcomeCompleted,
+			StartedAt: started,
+			EndedAt:   stopped,
+			Passes: []wipeengine.PassStatus{
+				{
+					Index:         1,
+					Name:          "Pass 1",
+					Pattern:       "0x00",
+					State:         "completed",
+					BytesWritten:  8011120640,
+					BytesVerified: 8011120640,
+					Mismatches:    0,
+					Duration:      2 * time.Minute,
+				},
+			},
+			ProgressPercent:   100,
+			VerificationScope: "Host-addressable area, LBA 0 to 15,646,719. Removable flash wear leveling, spare blocks, and remapped areas are not accessible to host overwrite and were not verified.",
+		}
+		host := platform.EvaluateHost(26100, "amd64", "AuthenticAMD")
+		report := BuildReport(drive, res, host, "Clean Slate 1.0.0", stopped)
+
+		assertRowValue(t, report.Rows, "Bus / media", "USB, removable / Removable Flash")
+		if !strings.Contains(report.PlainText, "Host-addressable area, LBA 0 to 15,646,719.") {
+			t.Errorf("missing LBA range in PlainText:\n%s", report.PlainText)
+		}
+		if !strings.Contains(report.PlainText, "Removable flash wear leveling, spare blocks, and remapped areas are not accessible to host overwrite and were not verified.") {
+			t.Errorf("missing removable flash wear-leveling caveat in PlainText:\n%s", report.PlainText)
+		}
+		if strings.Contains(report.PlainText, "host-protected areas") {
+			t.Errorf("removable flash report must not append HDD host-protected areas sentence:\n%s", report.PlainText)
+		}
+	})
 }
 
 func assertStrictCRLF(t *testing.T, text string) {

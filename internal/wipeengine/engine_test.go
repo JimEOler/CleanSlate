@@ -230,6 +230,27 @@ func sampleSATASSDDrive() discovery.DriveInfo {
 	}
 }
 
+func sampleRemovableFlashDrive(capacity uint64, sector uint32) discovery.DriveInfo {
+	return discovery.DriveInfo{
+		DiskNumber: 1,
+		DevicePath: `\\.\PHYSICALDRIVE1`,
+		Identity: discovery.StableIdentity{
+			Serial:        "047902743090",
+			UniqueID:      `USBSTOR\DISK&VEN_&PROD_&REV_PMAP\0707395F1B7F4924&0:YellowBox`,
+			Model:         "Generic Physical Disk",
+			CapacityBytes: capacity,
+			Bus:           discovery.BusUSB,
+			Media:         discovery.MediaRemovableFlash,
+		},
+		LogicalSectorBytes:  sector,
+		PhysicalSectorBytes: sector,
+		IsUSB:               true,
+		IsRemovable:         true,
+		Eligibility:         discovery.EligibleOverwrite,
+		StatusLabel:         "Eligible · overwrite (USB flash)",
+	}
+}
+
 func TestRunOverwrite_Level1FullZeroWriteFlushAndReadBack(t *testing.T) {
 	const sizeBytes uint64 = 2621440 // 2.5 MiB (5120 * 512B; non-1 MiB multiple)
 	const sector uint32 = 512
@@ -419,13 +440,48 @@ func TestRunOverwrite_RejectsMisalignedCapacityAndNonHDD(t *testing.T) {
 	})
 
 	t.Run("non_hdd_media_rejected", func(t *testing.T) {
-		disk := newFakeRawDisk(1048576, 512, 0xAA)
-		drive := sampleHDDDrive(1048576, 512)
-		drive.Identity.Media = discovery.MediaSSD
+		for _, media := range []discovery.MediaType{
+			discovery.MediaSSD,
+			discovery.MediaNVMe,
+			discovery.MediaSCM,
+			discovery.MediaUnknown,
+		} {
+			disk := newFakeRawDisk(1048576, 512, 0xAA)
+			drive := sampleHDDDrive(1048576, 512)
+			drive.Identity.Media = media
+			res := RunOverwrite(context.Background(), drive, disk, MethodLevel1, OverwriteOptions{}, nil)
+			if res.Outcome != OutcomeFailed || len(disk.writeCalls) != 0 {
+				t.Fatalf("expected OutcomeFailed with 0 writes for %s, got Outcome=%q writes=%d",
+					media, res.Outcome, len(disk.writeCalls))
+			}
+		}
+	})
+
+	t.Run("removable_flash_level1_with_tail_chunk_succeeds_and_includes_wear_leveling_scope", func(t *testing.T) {
+		const sizeBytes uint64 = 1048576 + 749568 // 1 MiB + 732 KiB tail (non-1 MiB multiple, 3512 sectors)
+		const sector uint32 = 512
+
+		disk := newFakeRawDisk(sizeBytes, sector, 0x5A)
+		drive := sampleRemovableFlashDrive(sizeBytes, sector)
 		res := RunOverwrite(context.Background(), drive, disk, MethodLevel1, OverwriteOptions{}, nil)
-		if res.Outcome != OutcomeFailed || len(disk.writeCalls) != 0 {
-			t.Fatalf("expected OutcomeFailed with 0 writes for MediaSSD, got Outcome=%q writes=%d",
-				res.Outcome, len(disk.writeCalls))
+
+		if res.Outcome != OutcomeCompleted {
+			t.Fatalf("Outcome = %q, want %q (err=%q)", res.Outcome, OutcomeCompleted, res.ErrMessage)
+		}
+		if len(disk.writeCalls) != 2 {
+			t.Fatalf("writeCalls = %d, want 2 (1 MiB + 749568 B tail)", len(disk.writeCalls))
+		}
+		if disk.writeCalls[0].length != 1048576 || disk.writeCalls[1].length != 749568 {
+			t.Fatalf("chunk lengths = (%d, %d), want (1048576, 749568)", disk.writeCalls[0].length, disk.writeCalls[1].length)
+		}
+		for i, b := range disk.data {
+			if b != 0x00 {
+				t.Fatalf("disk byte[%d] = 0x%02X, want 0x00", i, b)
+			}
+		}
+		const wantScope = "Host-addressable area, LBA 0 to 3,511. Removable flash wear leveling, spare blocks, and remapped areas are not accessible to host overwrite and were not verified."
+		if res.VerificationScope != wantScope {
+			t.Fatalf("VerificationScope = %q, want %q", res.VerificationScope, wantScope)
 		}
 	})
 

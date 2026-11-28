@@ -69,6 +69,9 @@ func ResolveMediaType(p RawDiskProbe) (MediaType, uint32) {
 				return MediaSSD, 0
 			}
 		}
+		if p.Bus == BusUSB && p.RemovableMedia {
+			return MediaRemovableFlash, 0
+		}
 		return MediaUnknown, 0
 	default:
 		return MediaUnknown, 0
@@ -110,6 +113,9 @@ func ResolveNativeSanitize(media MediaType, p RawDiskProbe) (bool, SanitizeMetho
 			return false, SanitizeNone, "USB bridge did not expose ATA Sanitize capability (Identify Word 59 unavailable)."
 		}
 		return false, SanitizeNone, "ATA Identify Device Word 59 could not be read to verify sanitize support."
+
+	case MediaRemovableFlash:
+		return false, SanitizeNone, "Removable USB flash drives do not expose ATA/NVMe firmware sanitize. Host overwrite is available, though wear-leveled/spare flash blocks outside host-visible LBAs cannot be independently verified."
 
 	default:
 		return false, SanitizeNone, "Device-native sanitize is only supported on positively identified SSD or NVMe drives."
@@ -216,6 +222,9 @@ func BuildDriveInfo(p RawDiskProbe) DriveInfo {
 	case media == MediaHDD:
 		eligibility = EligibleOverwrite
 		statusLabel = "Eligible · overwrite"
+	case media == MediaRemovableFlash:
+		eligibility = EligibleOverwrite
+		statusLabel = "Eligible · overwrite (USB flash)"
 	case (media == MediaSSD || media == MediaNVMe) && sanitizeSupported:
 		eligibility = EligibleNativeSanitize
 		statusLabel = "Eligible · native sanitize"
@@ -245,6 +254,7 @@ func BuildDriveInfo(p RawDiskProbe) DriveInfo {
 		PhysicalSectorBytes:     physicalSector,
 		SpindleRPM:              rpm,
 		IsUSB:                   isUSB,
+		IsRemovable:             p.RemovableMedia,
 		USBBridge:               usbBridge,
 		Volumes:                 volumes,
 		NativeSanitizeSupported: sanitizeSupported,

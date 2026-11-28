@@ -16,8 +16,10 @@ import {
   formatNumber,
   formatThroughput,
   formatVolumeDisplayName,
+  getRemovableFlashNotice,
   invalidatePreFlight,
   reconcileScanSelection,
+  sameStableIdentity,
   sanitizeMethodLabel,
 } from './state.js';
 
@@ -220,6 +222,19 @@ function renderTargetBanner(drive) {
         <div>Serial ${serial}</div>
         <div>${devPath} · ${busMedia}</div>
       </div>
+    </div>
+  `;
+}
+
+function renderFlashNotice(drive) {
+  const flashNotice = getRemovableFlashNotice(drive);
+  if (!flashNotice) {
+    return '';
+  }
+  return `
+    <div class="notice notice--warning">
+      <div class="notice-title">${escapeHtml(flashNotice.title)}</div>
+      <div>${escapeHtml(flashNotice.body)}</div>
     </div>
   `;
 }
@@ -433,6 +448,8 @@ function renderTargetScreen(drive) {
     `;
   }
 
+  const flashNoticeHtml = elig === 'eligible_overwrite' ? renderFlashNotice(drive) : '';
+
   const foreignNoticeHtml = foreignParts.length > 0
     ? `
       <div class="notice notice--warning">
@@ -460,6 +477,7 @@ function renderTargetScreen(drive) {
         ${volumesHtml}
       </div>
       ${statusNoticeHtml}
+      ${flashNoticeHtml}
       ${foreignNoticeHtml}
     `,
     footer: `
@@ -501,11 +519,13 @@ function renderMethodScreen(drive) {
   }).join('');
 
   const canRunChecks = Boolean(state.selectedMethod && cards.some((c) => c.enabled && c.id === state.selectedMethod));
+  const flashNoticeHtml = renderFlashNotice(drive);
 
   return {
     body: `
       <h1 class="screen-heading">Choose a wipe method</h1>
       <div class="method-list">${cardsHtml}</div>
+      ${flashNoticeHtml}
     `,
     footer: `
       <div class="footer-note">Methods are never substituted. If the selected method fails, the wipe stops.</div>
@@ -575,6 +595,7 @@ function renderConfirmScreen(drive) {
     actionBoxHtml = `
       <div class="confirm-box">
         <div><strong>This cannot be undone.</strong> ${escapeHtml(summary.warningText)}</div>
+        ${summary.flashWarningText ? `<div class="confirm-foreign"><strong>Removable flash notice:</strong> ${escapeHtml(summary.flashWarningText)}</div>` : ''}
         ${summary.foreignWarningText ? `<div class="confirm-foreign"><strong>Foreign OS warning:</strong> ${escapeHtml(summary.foreignWarningText)}</div>` : ''}
         <label class="confirm-check-label">
           <input
@@ -1050,22 +1071,62 @@ async function scanDrives() {
 
 async function runSafetyChecks() {
   const api = appApi();
-  const drive = selectedDrive();
+  let drive = selectedDrive();
   if (!api || !drive || !state.selectedMethod) {
     return;
   }
 
+  const isRetry = state.screen === 'confirm';
   const reqId = ++preFlightReqId;
   state.preFlightLoading = true;
   state.preFlightError = '';
   state.preFlight = null;
-  state.activeDrive = null;
+  state.activeDrive = drive;
   state.confirmed = false;
   state.startError = '';
   state.screen = 'confirm';
   render();
 
   try {
+    if (isRetry) {
+      const scanRes = await api.ScanDrives();
+      if (reqId !== preFlightReqId || state.screen !== 'confirm') {
+        return;
+      }
+      const drives = Array.isArray(scanRes?.drives) ? scanRes.drives : [];
+      const globalBlockReason = scanRes?.globalBlockReason || '';
+      state.scanResult = {
+        drives,
+        globalBlockReason,
+        mappedVolumeCount: scanRes?.mappedVolumeCount || 0,
+        scannedAt: scanRes?.scannedAt || '',
+      };
+
+      const refreshed = drives.find((d) => sameStableIdentity(d, drive)) || null;
+      if (!refreshed) {
+        const reconciled = reconcileScanSelection(drives, {
+          screen: 'target',
+          selectedDiskNumber: state.selectedDiskNumber,
+          selectedMethod: '',
+          prevDrive: drive,
+          globalBlockReason,
+        });
+        state.selectedDiskNumber = reconciled.selectedDiskNumber;
+        state.activeDrive = null;
+        state.selectedMethod = '';
+        state.preFlight = null;
+        state.preFlightError = '';
+        state.startError = '';
+        state.confirmed = false;
+        state.scanError = '';
+        state.screen = 'target';
+        return;
+      }
+      drive = refreshed;
+      state.selectedDiskNumber = refreshed.DiskNumber;
+      state.activeDrive = refreshed;
+    }
+
     const resp = await api.RunSafetyChecks(drive.DiskNumber, state.selectedMethod);
     if (reqId !== preFlightReqId || state.screen !== 'confirm') {
       if (resp?.passed) {
@@ -1080,9 +1141,6 @@ async function runSafetyChecks() {
     state.preFlight = resp;
     if (resp?.drive && (resp.drive.DevicePath || resp.drive.Identity?.CapacityBytes)) {
       state.activeDrive = resp.drive;
-      if (Number.isFinite(resp.drive.DiskNumber)) {
-        state.selectedDiskNumber = resp.drive.DiskNumber;
-      }
     }
     if (!resp?.passed && resp?.error) {
       state.preFlightError = resp.error;
@@ -1101,7 +1159,7 @@ async function runSafetyChecks() {
 }
 
 async function cancelPreFlight() {
-  preFlightReqId += 1;
+  const reqToken = ++preFlightReqId;
   state.preFlightLoading = false;
   state.preFlight = null;
   state.preFlightError = '';
@@ -1111,9 +1169,21 @@ async function cancelPreFlight() {
   const prevActive = state.activeDrive;
   state.activeDrive = null;
   const drives = state.scanResult?.drives || [];
-  if (prevActive && !drives.some((d) => d.DiskNumber === state.selectedDiskNumber)) {
-    const fallback = drives.find((d) => d.Identity?.Serial === prevActive.Identity?.Serial && d.Identity?.UniqueID === prevActive.Identity?.UniqueID) || drives[0];
-    state.selectedDiskNumber = fallback ? fallback.DiskNumber : null;
+  const currentSlot = drives.find((d) => d.DiskNumber === state.selectedDiskNumber) || null;
+  const relocated = Boolean(
+    prevActive && (
+      prevActive.DiskNumber !== state.selectedDiskNumber ||
+      !currentSlot ||
+      !sameStableIdentity(currentSlot, prevActive)
+    )
+  );
+  if (prevActive) {
+    const matched = drives.find((d) => sameStableIdentity(d, prevActive)) || null;
+    if (matched) {
+      state.selectedDiskNumber = matched.DiskNumber;
+    } else if (!currentSlot) {
+      state.selectedDiskNumber = drives[0] ? drives[0].DiskNumber : null;
+    }
   }
 
   state.screen = 'method';
@@ -1125,6 +1195,9 @@ async function cancelPreFlight() {
       await api.CancelPreFlight();
     } catch {
       // Ignore error when releasing or returning to method view.
+    }
+    if (relocated && reqToken === preFlightReqId && state.screen === 'method') {
+      await scanDrives();
     }
   }
 }

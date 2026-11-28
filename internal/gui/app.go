@@ -828,8 +828,8 @@ func validateMethodForDrive(drive discovery.DriveInfo, method wipeengine.WipeMet
 		if drive.Eligibility != discovery.EligibleOverwrite {
 			return fmt.Errorf("overwrite method %q is not permitted for drive %d (%s)", method, drive.DiskNumber, drive.Eligibility)
 		}
-		if drive.Identity.Media != discovery.MediaHDD {
-			return fmt.Errorf("overwrite method %q is only permitted for HDD media (got %q)", method, drive.Identity.Media)
+		if drive.Identity.Media != discovery.MediaHDD && drive.Identity.Media != discovery.MediaRemovableFlash {
+			return fmt.Errorf("overwrite method %q is only permitted for HDD or removable USB flash media (got %q)", method, drive.Identity.Media)
 		}
 		return nil
 	case wipeengine.MethodNativeSanitize:
