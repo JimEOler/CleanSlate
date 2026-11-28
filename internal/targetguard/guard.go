@@ -157,7 +157,7 @@ func (a *Authorizer) RunPreFlight(ctx context.Context, selected discovery.DriveI
 	checks[2].Detail = fmt.Sprintf("Verified read-only handle on %s", resolved.DevicePath)
 
 	// 4. Re-evaluate active host topology and drive protection fail-closed.
-	evaluated, err := a.evaluateTargetProtection(ctx, drives, selected)
+	evaluated, _, err := a.evaluateTargetProtection(ctx, drives, selected)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -210,29 +210,34 @@ func (a *Authorizer) AuthorizeAndOpen(
 		return nil, err
 	}
 
+	releaseAndFail := func(cause error) (*AuthorizedTarget, error) {
+		if relErr := existingLease.Release(); relErr != nil {
+			return nil, errors.Join(cause, fmt.Errorf("release volume lease: %w", relErr))
+		}
+		return nil, cause
+	}
+
 	// 2. Re-enumerate drives and match by StableIdentity.
 	drives, err := a.prober.Enumerate(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("re-enumerate drives: %w", err)
+		return releaseAndFail(fmt.Errorf("re-enumerate drives: %w", err))
 	}
 	resolved, err := findMatchingDrive(drives, selected)
 	if err != nil {
-		_ = existingLease.Release()
-		return nil, err
+		return releaseAndFail(err)
 	}
 
 	// 3. Re-evaluate systemguard protection fail-closed.
-	evaluated, err := a.evaluateTargetProtection(ctx, drives, selected)
+	evaluated, topoSnap, err := a.evaluateTargetProtection(ctx, drives, selected)
 	if err != nil {
-		_ = existingLease.Release()
-		return nil, err
+		return releaseAndFail(err)
 	}
 	resolved = evaluated
 
-	// 4. Ensure an active VolumeLease for resolved.DiskNumber.
+	// 4. Ensure an active VolumeLease covering all current volumes on resolved.DiskNumber.
 	var lease *volumecontrol.VolumeLease
 	if existingLease != nil && !existingLease.IsReleased() {
-		if existingLease.DiskNumber == resolved.DiskNumber {
+		if existingLease.DiskNumber == resolved.DiskNumber && leaseCoversTargetVolumes(existingLease, resolved.DiskNumber, topoSnap.VolumeExtents) {
 			lease = existingLease
 		} else {
 			if relErr := existingLease.Release(); relErr != nil {
@@ -290,20 +295,20 @@ func (a *Authorizer) evaluateTargetProtection(
 	ctx context.Context,
 	drives []discovery.DriveInfo,
 	selected discovery.DriveInfo,
-) (discovery.DriveInfo, error) {
+) (discovery.DriveInfo, systemguard.TopologySnapshot, error) {
 	topoSnap, err := a.topo.Snapshot(ctx)
 	if err != nil {
-		return discovery.DriveInfo{}, fmt.Errorf("snapshot host topology: %w", err)
+		return discovery.DriveInfo{}, systemguard.TopologySnapshot{}, fmt.Errorf("snapshot host topology: %w", err)
 	}
 
 	guardRes := systemguard.Evaluate(drives, topoSnap)
 	if guardRes.GlobalBlockReason != "" {
-		return discovery.DriveInfo{}, errors.New(guardRes.GlobalBlockReason)
+		return discovery.DriveInfo{}, systemguard.TopologySnapshot{}, errors.New(guardRes.GlobalBlockReason)
 	}
 
 	evaluated, err := findMatchingDrive(guardRes.Drives, selected)
 	if err != nil {
-		return discovery.DriveInfo{}, err
+		return discovery.DriveInfo{}, systemguard.TopologySnapshot{}, err
 	}
 
 	if evaluated.Eligibility != discovery.EligibleOverwrite && evaluated.Eligibility != discovery.EligibleNativeSanitize {
@@ -314,10 +319,60 @@ func (a *Authorizer) evaluateTargetProtection(
 		if detail == "" {
 			detail = string(evaluated.Eligibility)
 		}
-		return discovery.DriveInfo{}, fmt.Errorf("target drive %d is not eligible (%s): %s", evaluated.DiskNumber, evaluated.Eligibility, detail)
+		return discovery.DriveInfo{}, systemguard.TopologySnapshot{}, fmt.Errorf("target drive %d is not eligible (%s): %s", evaluated.DiskNumber, evaluated.Eligibility, detail)
 	}
 
-	return evaluated, nil
+	return evaluated, topoSnap, nil
+}
+
+func leaseCoversTargetVolumes(lease *volumecontrol.VolumeLease, diskNumber uint32, extents []systemguard.VolumeExtent) bool {
+	if lease == nil || lease.IsReleased() || lease.DiskNumber != diskNumber {
+		return false
+	}
+
+	expected := make(map[string]struct{})
+	for _, ext := range extents {
+		if ext.BenignNonDisk || !extentTouchesDisk(ext.DiskNumbers, diskNumber) {
+			continue
+		}
+		norm := normalizeVolumeGUID(ext.VolumeGUID)
+		if norm == "" {
+			return false
+		}
+		expected[norm] = struct{}{}
+	}
+
+	locked := make(map[string]struct{}, len(lease.LockedVolumes))
+	for _, guid := range lease.LockedVolumes {
+		norm := normalizeVolumeGUID(guid)
+		if norm == "" {
+			return false
+		}
+		locked[norm] = struct{}{}
+	}
+
+	if len(expected) != len(locked) {
+		return false
+	}
+	for guid := range expected {
+		if _, ok := locked[guid]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func extentTouchesDisk(disks []uint32, target uint32) bool {
+	for _, dn := range disks {
+		if dn == target {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeVolumeGUID(guid string) string {
+	return strings.ToUpper(strings.TrimRight(strings.TrimSpace(guid), `\`))
 }
 
 func validateConfirmation(selected discovery.DriveInfo, confirm Confirmation) error {

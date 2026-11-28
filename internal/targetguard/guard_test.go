@@ -840,3 +840,256 @@ func TestAuthorizeAndOpen_RejectsAmbiguousDuplicateIdentityAndBlockedDrive(t *te
 		}
 	})
 }
+
+func TestAuthorizeAndOpen_RefreshesStaleSameDiskLeaseOnVolumeTopologyChange(t *testing.T) {
+	selected := sampleDrive(1, "WDC WD2003FZEX", "WD-TARGET-1111", 2000398934016)
+	vol1GUID := `\\?\Volume{11111111-1111-1111-1111-111111111111}\`
+	vol2GUID := `\\?\Volume{22222222-2222-2222-2222-222222222222}\`
+	confirm := Confirmation{
+		Model:            selected.Identity.Model,
+		CapacityBytes:    selected.Identity.CapacityBytes,
+		SerialOrUniqueID: selected.Identity.DisplaySerial(),
+		Confirmed:        true,
+	}
+
+	t.Run("zero_to_one_volume_on_same_disk_locks_new_volume", func(t *testing.T) {
+		existingLease, err := volumecontrol.NewManager(&fakeVolumeAPI{}).LockAndDismount(1)
+		if err != nil {
+			t.Fatalf("setup 0-volume lease error: %v", err)
+		}
+
+		newHandle := &fakeVolHandle{}
+		volAPI := &fakeVolumeAPI{
+			extents: []systemguard.VolumeExtent{
+				{VolumeGUID: vol1GUID, MountPoint: `E:\`, DiskNumbers: []uint32{1}},
+			},
+			handles: map[string]*fakeVolHandle{vol1GUID: newHandle},
+		}
+		opener := &fakeHandleOpener{}
+
+		auth := NewAuthorizer(
+			&fakeDiskProber{drives: []discovery.DriveInfo{selected}},
+			&fakeTopologySource{snap: systemguard.TopologySnapshot{VolumeExtents: volAPI.extents}},
+			volumecontrol.NewManager(volAPI),
+			opener,
+		)
+
+		target, err := auth.AuthorizeAndOpen(context.Background(), selected, confirm, existingLease)
+		if err != nil {
+			t.Fatalf("AuthorizeAndOpen unexpected error: %v", err)
+		}
+		if !existingLease.IsReleased() {
+			t.Fatalf("old 0-volume lease must be released when a new volume appears")
+		}
+		if target.Lease == existingLease {
+			t.Fatalf("expected fresh lease locking new volume, got stale existingLease")
+		}
+		if !reflect.DeepEqual(target.Lease.LockedVolumes, []string{vol1GUID}) {
+			t.Fatalf("target.Lease.LockedVolumes = %v, want [%s]", target.Lease.LockedVolumes, vol1GUID)
+		}
+		if len(volAPI.openCalls) != 1 || volAPI.openCalls[0] != vol1GUID {
+			t.Fatalf("expected LockAndDismount to open %s, got %v", vol1GUID, volAPI.openCalls)
+		}
+		if err := target.Cleanup(); err != nil {
+			t.Fatalf("Cleanup error: %v", err)
+		}
+		if newHandle.closeCalls != 1 {
+			t.Fatalf("newHandle.closeCalls = %d, want 1", newHandle.closeCalls)
+		}
+	})
+
+	t.Run("one_to_two_volumes_on_same_disk_releases_old_and_locks_both", func(t *testing.T) {
+		oldVol1 := &fakeVolHandle{}
+		setupAPI := &fakeVolumeAPI{
+			extents: []systemguard.VolumeExtent{
+				{VolumeGUID: vol1GUID, MountPoint: `E:\`, DiskNumbers: []uint32{1}},
+			},
+			handles: map[string]*fakeVolHandle{vol1GUID: oldVol1},
+		}
+		existingLease, err := volumecontrol.NewManager(setupAPI).LockAndDismount(1)
+		if err != nil {
+			t.Fatalf("setup 1-volume lease error: %v", err)
+		}
+
+		newVol1 := &fakeVolHandle{}
+		newVol2 := &fakeVolHandle{}
+		volAPI := &fakeVolumeAPI{
+			extents: []systemguard.VolumeExtent{
+				{VolumeGUID: vol1GUID, MountPoint: `E:\`, DiskNumbers: []uint32{1}},
+				{VolumeGUID: vol2GUID, MountPoint: `F:\`, DiskNumbers: []uint32{1}},
+			},
+			handles: map[string]*fakeVolHandle{vol1GUID: newVol1, vol2GUID: newVol2},
+		}
+		opener := &fakeHandleOpener{}
+
+		auth := NewAuthorizer(
+			&fakeDiskProber{drives: []discovery.DriveInfo{selected}},
+			&fakeTopologySource{snap: systemguard.TopologySnapshot{VolumeExtents: volAPI.extents}},
+			volumecontrol.NewManager(volAPI),
+			opener,
+		)
+
+		target, err := auth.AuthorizeAndOpen(context.Background(), selected, confirm, existingLease)
+		if err != nil {
+			t.Fatalf("AuthorizeAndOpen unexpected error: %v", err)
+		}
+		if oldVol1.closeCalls != 1 || !existingLease.IsReleased() {
+			t.Fatalf("existingLease must be released before re-locking (closeCalls=%d, released=%v)", oldVol1.closeCalls, existingLease.IsReleased())
+		}
+		if target.Lease == existingLease {
+			t.Fatalf("expected fresh lease covering both volumes")
+		}
+		want := []string{vol1GUID, vol2GUID}
+		if !reflect.DeepEqual(target.Lease.LockedVolumes, want) {
+			t.Fatalf("target.Lease.LockedVolumes = %v, want %v", target.Lease.LockedVolumes, want)
+		}
+		_ = target.Cleanup()
+		if newVol1.closeCalls != 1 || newVol2.closeCalls != 1 {
+			t.Fatalf("new handles closeCalls = (%d, %d), want (1, 1)", newVol1.closeCalls, newVol2.closeCalls)
+		}
+	})
+
+	t.Run("changed_volume_guid_on_same_disk_reacquires_lease", func(t *testing.T) {
+		oldVol1 := &fakeVolHandle{}
+		setupAPI := &fakeVolumeAPI{
+			extents: []systemguard.VolumeExtent{
+				{VolumeGUID: vol1GUID, MountPoint: `E:\`, DiskNumbers: []uint32{1}},
+			},
+			handles: map[string]*fakeVolHandle{vol1GUID: oldVol1},
+		}
+		existingLease, err := volumecontrol.NewManager(setupAPI).LockAndDismount(1)
+		if err != nil {
+			t.Fatalf("setup lease error: %v", err)
+		}
+
+		newVol2 := &fakeVolHandle{}
+		volAPI := &fakeVolumeAPI{
+			extents: []systemguard.VolumeExtent{
+				{VolumeGUID: vol2GUID, MountPoint: `F:\`, DiskNumbers: []uint32{1}},
+			},
+			handles: map[string]*fakeVolHandle{vol2GUID: newVol2},
+		}
+		auth := NewAuthorizer(
+			&fakeDiskProber{drives: []discovery.DriveInfo{selected}},
+			&fakeTopologySource{snap: systemguard.TopologySnapshot{VolumeExtents: volAPI.extents}},
+			volumecontrol.NewManager(volAPI),
+			&fakeHandleOpener{},
+		)
+
+		target, err := auth.AuthorizeAndOpen(context.Background(), selected, confirm, existingLease)
+		if err != nil {
+			t.Fatalf("AuthorizeAndOpen unexpected error: %v", err)
+		}
+		if oldVol1.closeCalls != 1 || !existingLease.IsReleased() {
+			t.Fatalf("stale vol1 lease must be released")
+		}
+		if !reflect.DeepEqual(target.Lease.LockedVolumes, []string{vol2GUID}) {
+			t.Fatalf("target.Lease.LockedVolumes = %v, want [%s]", target.Lease.LockedVolumes, vol2GUID)
+		}
+		_ = target.Cleanup()
+		if newVol2.closeCalls != 1 {
+			t.Fatalf("newVol2.closeCalls = %d, want 1", newVol2.closeCalls)
+		}
+	})
+}
+
+func TestAuthorizeAndOpen_ReleasesExistingLeaseOnPostConfirmationErrors(t *testing.T) {
+	selected := sampleDrive(1, "WDC WD2003FZEX", "WD-TARGET-1111", 2000398934016)
+	volGUID := `\\?\Volume{11111111-1111-1111-1111-111111111111}\`
+	confirm := Confirmation{
+		Model:            selected.Identity.Model,
+		CapacityBytes:    selected.Identity.CapacityBytes,
+		SerialOrUniqueID: selected.Identity.DisplaySerial(),
+		Confirmed:        true,
+	}
+
+	makeExistingLease := func(t *testing.T) (*volumecontrol.VolumeLease, *fakeVolHandle) {
+		t.Helper()
+		vh := &fakeVolHandle{}
+		setupAPI := &fakeVolumeAPI{
+			extents: []systemguard.VolumeExtent{
+				{VolumeGUID: volGUID, MountPoint: `E:\`, DiskNumbers: []uint32{1}},
+			},
+			handles: map[string]*fakeVolHandle{volGUID: vh},
+		}
+		lease, err := volumecontrol.NewManager(setupAPI).LockAndDismount(1)
+		if err != nil {
+			t.Fatalf("setup LockAndDismount error: %v", err)
+		}
+		return lease, vh
+	}
+
+	t.Run("enumerate_error_releases_existing_lease", func(t *testing.T) {
+		existingLease, vh := makeExistingLease(t)
+		opener := &fakeHandleOpener{}
+		auth := NewAuthorizer(
+			&fakeDiskProber{enumErr: errors.New("WMI query failed")},
+			&fakeTopologySource{},
+			volumecontrol.NewManager(&fakeVolumeAPI{}),
+			opener,
+		)
+
+		target, err := auth.AuthorizeAndOpen(context.Background(), selected, confirm, existingLease)
+		if err == nil || target != nil {
+			t.Fatalf("expected error and nil target, got (%+v, %v)", target, err)
+		}
+		if vh.closeCalls != 1 || !existingLease.IsReleased() {
+			t.Fatalf("existingLease must be released on Enumerate failure (closeCalls=%d, released=%v)", vh.closeCalls, existingLease.IsReleased())
+		}
+		if len(opener.calls) != 0 {
+			t.Fatalf("opener must not be called")
+		}
+	})
+
+	t.Run("stale_disk_swap_releases_existing_lease", func(t *testing.T) {
+		existingLease, vh := makeExistingLease(t)
+		swapped := sampleDrive(1, "Seagate Barracuda", "ST-IMPOSTOR-9999", 500107862016)
+		opener := &fakeHandleOpener{}
+		auth := NewAuthorizer(
+			&fakeDiskProber{drives: []discovery.DriveInfo{swapped}},
+			&fakeTopologySource{},
+			volumecontrol.NewManager(&fakeVolumeAPI{}),
+			opener,
+		)
+
+		target, err := auth.AuthorizeAndOpen(context.Background(), selected, confirm, existingLease)
+		if err == nil || target != nil {
+			t.Fatalf("expected error and nil target, got (%+v, %v)", target, err)
+		}
+		if vh.closeCalls != 1 || !existingLease.IsReleased() {
+			t.Fatalf("existingLease must be released on stale swap (closeCalls=%d, released=%v)", vh.closeCalls, existingLease.IsReleased())
+		}
+		if len(opener.calls) != 0 {
+			t.Fatalf("opener must not be called")
+		}
+	})
+
+	t.Run("newly_protected_disk_releases_existing_lease", func(t *testing.T) {
+		existingLease, vh := makeExistingLease(t)
+		opener := &fakeHandleOpener{}
+		auth := NewAuthorizer(
+			&fakeDiskProber{drives: []discovery.DriveInfo{selected}},
+			&fakeTopologySource{
+				snap: systemguard.TopologySnapshot{
+					VolumeExtents: []systemguard.VolumeExtent{
+						{VolumeGUID: volGUID, MountPoint: `E:\`, DiskNumbers: []uint32{1}},
+					},
+					PagefileDisks: map[uint32]string{1: `E:\pagefile.sys`},
+				},
+			},
+			volumecontrol.NewManager(&fakeVolumeAPI{}),
+			opener,
+		)
+
+		target, err := auth.AuthorizeAndOpen(context.Background(), selected, confirm, existingLease)
+		if err == nil || target != nil {
+			t.Fatalf("expected error and nil target, got (%+v, %v)", target, err)
+		}
+		if vh.closeCalls != 1 || !existingLease.IsReleased() {
+			t.Fatalf("existingLease must be released on protected disk (closeCalls=%d, released=%v)", vh.closeCalls, existingLease.IsReleased())
+		}
+		if len(opener.calls) != 0 {
+			t.Fatalf("opener must not be called")
+		}
+	})
+}
