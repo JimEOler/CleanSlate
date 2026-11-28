@@ -1,0 +1,11 @@
+{
+  "$schema": "https://wails.io/schemas/config.v2.json",
+  "name": "Clean Slate",
+  "outputfilename": "cleanslate",
+  "frontend:install": "",
+  "frontend:build": "",
+  "info": {
+    "productName": "Clean Slate",
+    "productVersion": "1.0.0"
+  }
+}
