@@ -488,6 +488,51 @@ func TestBuildReport_FailedAndInconclusiveAndNativeSanitize(t *testing.T) {
 			t.Errorf("removable flash report must not append HDD host-protected areas sentence:\n%s", report.PlainText)
 		}
 	})
+
+	t.Run("fast_wipe_records_skipped_read_back_honestly", func(t *testing.T) {
+		drive := discovery.DriveInfo{
+			DiskNumber: 1,
+			DevicePath: `\\.\PHYSICALDRIVE1`,
+			Identity: discovery.StableIdentity{
+				Model:         "Generic Physical Disk",
+				Serial:        "047902743090",
+				CapacityBytes: 8011120640,
+				Bus:           discovery.BusUSB,
+				Media:         discovery.MediaRemovableFlash,
+			},
+			IsUSB:              true,
+			IsRemovable:        true,
+			LogicalSectorBytes: 512,
+			Eligibility:        discovery.EligibleOverwrite,
+		}
+		res := wipeengine.WipeResult{
+			Method:    wipeengine.MethodFast,
+			Outcome:   wipeengine.OutcomeCompleted,
+			StartedAt: started,
+			EndedAt:   stopped,
+			Passes: []wipeengine.PassStatus{
+				{
+					Index:         1,
+					Name:          "Pass 1",
+					Pattern:       "0x00",
+					State:         "completed",
+					BytesWritten:  8011120640,
+					BytesVerified: 0,
+					Duration:      45 * time.Second,
+				},
+			},
+			ProgressPercent:   100,
+			VerificationScope: "No read-back verification was performed. One pass of 0x00 was written and flushed across the host-addressable area, LBA 0 to 15,646,719. Removable flash wear leveling, spare blocks, and remapped areas are not accessible to host overwrite.",
+		}
+		host := platform.EvaluateHost(26100, "amd64", "AuthenticAMD")
+		report := BuildReport(drive, res, host, "Clean Slate 1.0.0", stopped)
+
+		assertRowValue(t, report.Rows, "Method", "Fast wipe, single-pass zero overwrite (0x00, no read-back)")
+		assertRowValue(t, report.Rows, "Pass 1", "0x00, written + flushed (8,011,120,640 bytes), read-back skipped")
+		if !strings.Contains(report.PlainText, "No read-back verification was performed.") {
+			t.Errorf("missing no-read-back verification scope in PlainText:\n%s", report.PlainText)
+		}
+	})
 }
 
 func assertStrictCRLF(t *testing.T, text string) {

@@ -130,13 +130,18 @@ function makePassingChecks() {
   ];
 }
 
-test('deriveMethodCards enables level1 and level2 only for eligible HDD and disables native_sanitize', () => {
+test('deriveMethodCards enables fast, level1, and level2 only for eligible HDD and disables native_sanitize', () => {
   const cards = deriveMethodCards(eligibleHDD);
-  assert.equal(cards.length, 3);
+  assert.equal(cards.length, 4);
 
+  const fast = cards.find((c) => c.id === 'fast');
   const l1 = cards.find((c) => c.id === 'level1');
   const l2 = cards.find((c) => c.id === 'level2');
   const ns = cards.find((c) => c.id === 'native_sanitize');
+
+  assert.equal(fast.enabled, true);
+  assert.equal(fast.passesText, '1 pass (fast)');
+  assert.match(fast.description, /skips read-back/i);
 
   assert.equal(l1.enabled, true);
   assert.equal(l1.passesText, '1 pass');
@@ -156,10 +161,12 @@ test('deriveMethodCards enables level1 and level2 only for eligible HDD and disa
 
 test('deriveMethodCards enables native_sanitize only for eligible SSD/NVMe and forbids overwrite', () => {
   const cards = deriveMethodCards(eligibleNVMe);
+  const fast = cards.find((c) => c.id === 'fast');
   const l1 = cards.find((c) => c.id === 'level1');
   const l2 = cards.find((c) => c.id === 'level2');
   const ns = cards.find((c) => c.id === 'native_sanitize');
 
+  assert.equal(fast.enabled, false);
   assert.equal(l1.enabled, false);
   assert.equal(l2.enabled, false);
   assert.match(l1.disabledReason, /SSD or NVMe/i);
@@ -173,7 +180,7 @@ test('deriveMethodCards enables native_sanitize only for eligible SSD/NVMe and f
 test('deriveMethodCards disables all methods for blocked/protected/null drives', () => {
   for (const d of [blockedUSB, null, undefined]) {
     const cards = deriveMethodCards(d);
-    assert.equal(cards.length, 3);
+    assert.equal(cards.length, 4);
     assert.equal(cards.every((c) => c.enabled === false), true);
     assert.equal(defaultMethodForDrive(d), '');
   }
@@ -417,13 +424,18 @@ const eligibleUSBFlash = {
   ForeignOSPartitions: null,
 };
 
-test('deriveMethodCards enables level1 and level2 for Removable Flash with wear-leveling notice and disables native_sanitize', () => {
+test('deriveMethodCards enables fast, level1, and level2 for Removable Flash with wear-leveling notice and disables native_sanitize', () => {
   const cards = deriveMethodCards(eligibleUSBFlash);
-  assert.equal(cards.length, 3);
+  assert.equal(cards.length, 4);
 
+  const fast = cards.find((c) => c.id === 'fast');
   const l1 = cards.find((c) => c.id === 'level1');
   const l2 = cards.find((c) => c.id === 'level2');
   const ns = cards.find((c) => c.id === 'native_sanitize');
+
+  assert.equal(fast.enabled, true);
+  assert.equal(fast.passesText, '1 pass (fast)');
+  assert.match(fast.note, /wear-leveled/i);
 
   assert.equal(l1.enabled, true);
   assert.equal(l1.passesText, '1 pass');
@@ -473,4 +485,20 @@ test('getVolumeLockGuidance returns actionable steps on FSCTL_LOCK_VOLUME failur
   assert.match(g.steps[0], /File Explorer/i);
 
   assert.equal(getVolumeLockGuidance({ passed: true, checks: makePassingChecks() }, '', '', driveWithD), null);
+});
+
+test('buildResultFacts shows skipped read-back for Fast wipe instead of 0 mismatches', () => {
+  const fastResult = buildResultFacts({
+    Method: 'fast',
+    Outcome: 'completed',
+    StartedAt: '2026-11-28T18:00:00Z',
+    EndedAt: '2026-11-28T18:00:45Z',
+    Mismatches: 0,
+    ProgressPercent: 100,
+    Passes: [{ Index: 1, Name: 'Pass 1', Pattern: '0x00', State: 'completed', BytesWritten: 8011120640, BytesVerified: 0 }],
+  });
+  const verifyRow = fastResult.facts.find((f) => f.k === 'Read-back verification');
+  const mismatchRow = fastResult.facts.find((f) => f.k === 'Read-back mismatches');
+  assert.equal(verifyRow?.v, 'Skipped (Fast wipe)');
+  assert.equal(mismatchRow, undefined);
 });

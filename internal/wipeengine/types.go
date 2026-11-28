@@ -31,6 +31,7 @@ var ErrDeviceDisconnected = errors.New("device disconnected")
 type WipeMethod string
 
 const (
+	MethodFast           WipeMethod = "fast"
 	MethodLevel1         WipeMethod = "level1"
 	MethodLevel2         WipeMethod = "level2"
 	MethodNativeSanitize WipeMethod = "native_sanitize"

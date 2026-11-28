@@ -111,6 +111,11 @@ func appendIdentityRows(rows []ReportRow, drive discovery.DriveInfo) []ReportRow
 
 func appendMethodAndPassRows(rows []ReportRow, drive discovery.DriveInfo, res wipeengine.WipeResult) []ReportRow {
 	switch res.Method {
+	case wipeengine.MethodFast:
+		rows = append(rows,
+			ReportRow{Key: "Method", Value: "Fast wipe, single-pass zero overwrite (0x00, no read-back)"},
+			ReportRow{Key: "", Value: "Note: fast single-pass overwrite flushed at end of pass; read-back verification was skipped."},
+		)
 	case wipeengine.MethodLevel1:
 		rows = append(rows, ReportRow{Key: "Method", Value: "Level 1, single-pass zero overwrite (0x00)"})
 	case wipeengine.MethodLevel2:
@@ -135,7 +140,7 @@ func appendMethodAndPassRows(rows []ReportRow, drive discovery.DriveInfo, res wi
 			if p.Index <= 0 {
 				key = valueOrDefault(p.Name, "Pass")
 			}
-			rows = append(rows, ReportRow{Key: key, Value: formatPassStatus(p)})
+			rows = append(rows, ReportRow{Key: key, Value: formatPassStatus(p, res.Method == wipeengine.MethodFast)})
 		}
 	}
 	return rows
@@ -159,7 +164,16 @@ func appendTimingAndProgressRows(rows []ReportRow, res wipeengine.WipeResult, ou
 		ReportRow{Key: "Progress reached", Value: formatProgress(res, outcome)},
 	)
 
-	if res.Method != wipeengine.MethodNativeSanitize && outcome != "COMPLETED" {
+	if res.Method == wipeengine.MethodFast && outcome != "COMPLETED" {
+		var written uint64
+		if len(res.Passes) > 0 {
+			written = res.Passes[0].BytesWritten
+		}
+		rows = append(rows, ReportRow{
+			Key:   "Bytes written",
+			Value: fmt.Sprintf("%s bytes (read-back skipped)", formatUintComma(written)),
+		})
+	} else if res.Method != wipeengine.MethodNativeSanitize && outcome != "COMPLETED" {
 		rows = append(rows, ReportRow{
 			Key:   "Last verified",
 			Value: fmt.Sprintf("%s bytes (active pass)", formatUintComma(res.LastVerifiedOffset)),
@@ -248,6 +262,17 @@ func buildVerificationScopeLines(drive discovery.DriveInfo, res wipeengine.WipeR
 		if !strings.Contains(lower, "does not guarantee") {
 			lines = append(lines, "Microsoft notes IOCTL_STORAGE_REINITIALIZE_MEDIA does not guarantee data unrecoverability across all areas of the media.")
 		}
+	} else if res.Method == wipeengine.MethodFast {
+		if !strings.Contains(lower, "no read-back verification") {
+			lines = append(lines, "No read-back verification was performed.")
+		}
+		if drive.Identity.Media == discovery.MediaRemovableFlash {
+			if !strings.Contains(lower, "wear leveling") || !strings.Contains(lower, "spare blocks") || !strings.Contains(lower, "remapped") {
+				lines = append(lines, "Removable flash wear leveling, spare blocks, and remapped areas are not accessible to host overwrite.")
+			}
+		} else if !strings.Contains(lower, "remapped") || !strings.Contains(lower, "host-protected") {
+			lines = append(lines, "Remapped sectors and host-protected areas are not accessible to the tool.")
+		}
 	} else if drive.Identity.Media == discovery.MediaRemovableFlash {
 		if !strings.Contains(lower, "wear leveling") || !strings.Contains(lower, "spare blocks") || !strings.Contains(lower, "remapped") {
 			lines = append(lines, "Removable flash wear leveling, spare blocks, and remapped areas are not accessible to host overwrite and were not verified.")
@@ -293,12 +318,32 @@ func normalizeOutcome(o wipeengine.WipeOutcome) string {
 	}
 }
 
-func formatPassStatus(p wipeengine.PassStatus) string {
+func formatPassStatus(p wipeengine.PassStatus, skipVerify bool) string {
 	pattern := strings.TrimSpace(p.Pattern)
 	if pattern == "crypto/rand" {
 		pattern = "Random (crypto/rand)"
 	} else if pattern == "" {
 		pattern = "Unspecified pattern"
+	}
+
+	if skipVerify {
+		switch strings.ToLower(strings.TrimSpace(p.State)) {
+		case "completed":
+			return fmt.Sprintf("%s, written + flushed (%s bytes), read-back skipped",
+				pattern, formatUintComma(p.BytesWritten))
+		case "failed":
+			return fmt.Sprintf("%s, failed (written %s bytes, read-back skipped)",
+				pattern, formatUintComma(p.BytesWritten))
+		case "inconclusive":
+			return fmt.Sprintf("%s, stopped / inconclusive (written %s bytes, read-back skipped)",
+				pattern, formatUintComma(p.BytesWritten))
+		case "pending":
+			return fmt.Sprintf("%s, not started (pending)", pattern)
+		default:
+			state := valueOrDefault(p.State, "unknown")
+			return fmt.Sprintf("%s, %s (written %s bytes, read-back skipped)",
+				pattern, state, formatUintComma(p.BytesWritten))
+		}
 	}
 
 	switch strings.ToLower(strings.TrimSpace(p.State)) {

@@ -962,3 +962,92 @@ func TestStorageDeviceIDPropertyAndVPD83AssociationFiltering(t *testing.T) {
 		t.Fatalf("expected device ASCII EUI identifier in %v", got)
 	}
 }
+
+func TestRunOverwrite_FastWipeWritesFullZeroPassFlushesOnceAndSkipsReadBack(t *testing.T) {
+	const diskSize = (2 * DefaultChunkSize) + (DefaultChunkSize / 2) // 2.5 MiB (non-1 MiB multiple)
+	const sectorSize = 512
+
+	t.Run("hdd_completed_single_flush_zero_reads", func(t *testing.T) {
+		disk := newFakeRawDisk(diskSize, sectorSize, 0xA5)
+		drive := sampleHDDDrive(diskSize, sectorSize)
+		alloc := &trackingAllocator{}
+		res := RunOverwrite(context.Background(), drive, disk, MethodFast, OverwriteOptions{
+			Allocator: alloc,
+		}, nil)
+		if alloc.allocCalls != 1 || alloc.releaseCalls != 1 {
+			t.Fatalf("alloc/release calls = (%d, %d), want (1, 1)", alloc.allocCalls, alloc.releaseCalls)
+		}
+
+		if res.Outcome != OutcomeCompleted {
+			t.Fatalf("Outcome = %q, want %q (err=%q)", res.Outcome, OutcomeCompleted, res.ErrMessage)
+		}
+		if res.Headline != "Fast wipe completed" {
+			t.Fatalf("Headline = %q, want %q", res.Headline, "Fast wipe completed")
+		}
+		if disk.readCalls != 0 {
+			t.Fatalf("ReadAt calls = %d, want 0 (Fast wipe must skip read-back)", disk.readCalls)
+		}
+		if disk.flushCalls != 1 {
+			t.Fatalf("Flush calls = %d, want 1 (single end-of-pass flush)", disk.flushCalls)
+		}
+		if len(disk.writeCalls) != 3 {
+			t.Fatalf("WriteAt chunk count = %d, want 3 (1 MiB, 1 MiB, 0.5 MiB)", len(disk.writeCalls))
+		}
+		for i, b := range disk.data {
+			if b != 0x00 {
+				t.Fatalf("byte %d = 0x%02X, want 0x00", i, b)
+			}
+		}
+		if res.LastVerifiedOffset != 0 {
+			t.Fatalf("LastVerifiedOffset = %d, want 0 (no read-back)", res.LastVerifiedOffset)
+		}
+		if len(res.Passes) != 1 || res.Passes[0].BytesWritten != diskSize || res.Passes[0].BytesVerified != 0 {
+			t.Fatalf("unexpected pass stats: %+v", res.Passes)
+		}
+		if !strings.Contains(res.VerificationScope, "No read-back verification was performed") || !strings.Contains(res.VerificationScope, "LBA 0 to 5,119") {
+			t.Fatalf("unexpected VerificationScope: %q", res.VerificationScope)
+		}
+	})
+
+	t.Run("removable_flash_includes_wear_leveling_caveat", func(t *testing.T) {
+		disk := newFakeRawDisk(diskSize, sectorSize, 0xCC)
+		drive := sampleHDDDrive(diskSize, sectorSize)
+		drive.Identity.Bus = discovery.BusUSB
+		drive.Identity.Media = discovery.MediaRemovableFlash
+		drive.IsUSB = true
+		drive.IsRemovable = true
+
+		alloc := &trackingAllocator{}
+		res := RunOverwrite(context.Background(), drive, disk, MethodFast, OverwriteOptions{
+			Allocator: alloc,
+		}, nil)
+		if alloc.allocCalls != 1 || alloc.releaseCalls != 1 {
+			t.Fatalf("alloc/release calls = (%d, %d), want (1, 1)", alloc.allocCalls, alloc.releaseCalls)
+		}
+		if res.Outcome != OutcomeCompleted {
+			t.Fatalf("Outcome = %q, want %q (err=%q)", res.Outcome, OutcomeCompleted, res.ErrMessage)
+		}
+		if !strings.Contains(res.VerificationScope, "No read-back verification was performed") ||
+			!strings.Contains(res.VerificationScope, "Removable flash wear leveling") {
+			t.Fatalf("unexpected flash VerificationScope: %q", res.VerificationScope)
+		}
+	})
+
+	t.Run("end_of_pass_flush_error_fails_wipe", func(t *testing.T) {
+		disk := newFakeRawDisk(diskSize, sectorSize, 0xA5)
+		disk.onFlush = func(_ int) error {
+			return errors.New("controller flush failure")
+		}
+		drive := sampleHDDDrive(diskSize, sectorSize)
+		alloc := &trackingAllocator{}
+		res := RunOverwrite(context.Background(), drive, disk, MethodFast, OverwriteOptions{
+			Allocator: alloc,
+		}, nil)
+		if alloc.allocCalls != 1 || alloc.releaseCalls != 1 {
+			t.Fatalf("alloc/release calls = (%d, %d), want (1, 1)", alloc.allocCalls, alloc.releaseCalls)
+		}
+		if res.Outcome != OutcomeFailed {
+			t.Fatalf("Outcome = %q, want %q", res.Outcome, OutcomeFailed)
+		}
+	})
+}

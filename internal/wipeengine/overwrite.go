@@ -101,19 +101,24 @@ func RunOverwrite(
 	}
 	writeBuf = writeBuf[:chunkSize]
 
-	verifyBuf, releaseVerify, err := allocator.Alloc(chunkSize)
-	if err != nil {
-		return preValidationFailedResult(method, startedAt, nowFn(), fmt.Errorf("allocate verify buffer: %w", err))
-	}
-	defer func() {
-		if releaseVerify != nil {
-			releaseVerify()
+	skipVerify := method == MethodFast
+	var verifyBuf []byte
+	if !skipVerify {
+		var releaseVerify func()
+		verifyBuf, releaseVerify, err = allocator.Alloc(chunkSize)
+		if err != nil {
+			return preValidationFailedResult(method, startedAt, nowFn(), fmt.Errorf("allocate verify buffer: %w", err))
 		}
-	}()
-	if len(verifyBuf) < chunkSize {
-		return preValidationFailedResult(method, startedAt, nowFn(), fmt.Errorf("verify buffer length %d < chunk size %d", len(verifyBuf), chunkSize))
+		defer func() {
+			if releaseVerify != nil {
+				releaseVerify()
+			}
+		}()
+		if len(verifyBuf) < chunkSize {
+			return preValidationFailedResult(method, startedAt, nowFn(), fmt.Errorf("verify buffer length %d < chunk size %d", len(verifyBuf), chunkSize))
+		}
+		verifyBuf = verifyBuf[:chunkSize]
 	}
-	verifyBuf = verifyBuf[:chunkSize]
 
 	tracker := &overwriteTracker{
 		method:         method,
@@ -127,7 +132,7 @@ func RunOverwrite(
 		totalWorkBytes: uint64(len(templates)) * sizeBytes,
 	}
 
-	verificationScope := formatOverwriteVerificationScope(drive.Identity.Media, sizeBytes, sectorBytes)
+	verificationScope := formatOverwriteVerificationScope(method, drive.Identity.Media, sizeBytes, sectorBytes)
 	var lastVerifiedOffset uint64
 
 	for passIdx, tpl := range templates {
@@ -158,7 +163,6 @@ func RunOverwrite(
 				chunkLen = remaining
 			}
 			wSlice := writeBuf[:chunkLen]
-			vSlice := verifyBuf[:chunkLen]
 
 			if tpl.random {
 				if _, err := io.ReadFull(randReader, wSlice); err != nil {
@@ -175,10 +179,19 @@ func RunOverwrite(
 			}
 			passes[passIdx].BytesWritten += chunkLen
 
+			if skipVerify {
+				offset += chunkLen
+				chunkIdx++
+				tracker.recordSample(passIdx, offset)
+				tracker.emit(passIdx, offset, false, fmt.Sprintf("%s (%s): %s / %s written", tpl.name, tpl.pattern, formatUintComma(offset), formatUintComma(sizeBytes)), true)
+				continue
+			}
+
 			if flushErr := disk.Flush(); flushErr != nil {
 				return tracker.abortChunkIO(passIdx, passStart, offset, chunkIdx, sectorBytes, lastVerifiedOffset, verificationScope, true, fmt.Sprintf("flush error at offset %d: %v", offset, flushErr), flushErr)
 			}
 
+			vSlice := verifyBuf[:chunkLen]
 			passes[passIdx].State = "verifying"
 			nRead, readErr := disk.ReadAt(vSlice, int64(offset))
 			if readErr != nil {
@@ -210,12 +223,35 @@ func RunOverwrite(
 			tracker.emit(passIdx, offset, false, fmt.Sprintf("%s (%s): %s / %s verified", tpl.name, tpl.pattern, formatUintComma(offset), formatUintComma(sizeBytes)), true)
 		}
 
+		if skipVerify {
+			if flushErr := disk.Flush(); flushErr != nil {
+				return tracker.abortChunkIO(passIdx, passStart, sizeBytes, chunkIdx, sectorBytes, lastVerifiedOffset, verificationScope, true, fmt.Sprintf("end-of-pass flush error: %v", flushErr), flushErr)
+			}
+		}
+
 		passes[passIdx].Duration = nonNegativeDuration(nowFn().Sub(passStart))
 		passes[passIdx].State = "completed"
 		tracker.emit(passIdx, sizeBytes, true, fmt.Sprintf("%s (%s): completed", tpl.name, tpl.pattern), true)
 	}
 
 	endedAt := nowFn()
+	if skipVerify {
+		tracker.emit(len(passes)-1, sizeBytes, true, "Fast wipe completed (no read-back verification)", false)
+		return WipeResult{
+			Method:             method,
+			Outcome:            OutcomeCompleted,
+			Headline:           "Fast wipe completed",
+			Summary:            fmt.Sprintf("One pass of 0x00 wrote and flushed %s bytes across the host-addressable area. No read-back verification was performed.", formatUintComma(sizeBytes)),
+			StartedAt:          startedAt,
+			EndedAt:            endedAt,
+			Passes:             clonePasses(passes),
+			Mismatches:         0,
+			LastVerifiedOffset: 0,
+			ProgressPercent:    100,
+			VerificationScope:  verificationScope,
+		}
+	}
+
 	tracker.emit(len(passes)-1, sizeBytes, true, "Overwrite and read-back verification completed", false)
 
 	return WipeResult{
@@ -245,7 +281,7 @@ func validateOverwriteInputs(
 
 	var templates []passTemplate
 	switch method {
-	case MethodLevel1:
+	case MethodFast, MethodLevel1:
 		templates = []passTemplate{
 			{name: "Pass 1", pattern: "0x00", fill: 0x00},
 		}
@@ -431,6 +467,13 @@ func (t *overwriteTracker) abortChunkIO(
 	return t.finishFailed(passIdx, lastVerifiedOffset, verificationScope, 0, &offCopy, &lbaCopy, &chunkCopy, errMsg)
 }
 
+func (t *overwriteTracker) progressOffsetFor(passIdx int, lastVerifiedOffset uint64) uint64 {
+	if t.method == MethodFast && passIdx >= 0 && passIdx < len(t.passes) {
+		return t.passes[passIdx].BytesWritten
+	}
+	return lastVerifiedOffset
+}
+
 func (t *overwriteTracker) finishFailed(
 	passIdx int,
 	lastVerifiedOffset uint64,
@@ -442,12 +485,15 @@ func (t *overwriteTracker) finishFailed(
 	errMsg string,
 ) WipeResult {
 	endedAt := t.nowFn()
-	pct := t.overallPercent(passIdx, lastVerifiedOffset)
-	t.emit(passIdx, lastVerifiedOffset, true, "Failed: "+errMsg, false)
+	progOffset := t.progressOffsetFor(passIdx, lastVerifiedOffset)
+	pct := t.overallPercent(passIdx, progOffset)
+	t.emit(passIdx, progOffset, true, "Failed: "+errMsg, false)
 
 	headline := "Overwrite failed"
 	if mismatches > 0 {
 		headline = "Read-back verification mismatch detected"
+	} else if t.method == MethodFast {
+		headline = "Fast wipe failed"
 	}
 	return WipeResult{
 		Method:             t.method,
@@ -476,18 +522,23 @@ func (t *overwriteTracker) finishInconclusive(
 	disconnected bool,
 ) WipeResult {
 	endedAt := t.nowFn()
-	pct := t.overallPercent(passIdx, lastVerifiedOffset)
-	t.emit(passIdx, lastVerifiedOffset, true, "Inconclusive: "+reason, false)
+	progOffset := t.progressOffsetFor(passIdx, lastVerifiedOffset)
+	pct := t.overallPercent(passIdx, progOffset)
+	t.emit(passIdx, progOffset, true, "Inconclusive: "+reason, false)
 
 	headline := "Wipe cancelled — outcome inconclusive"
 	if disconnected {
 		headline = "Drive disconnected — outcome inconclusive"
 	}
+	summary := fmt.Sprintf("Stopped with %s bytes verified in the active pass: %s", formatUintComma(lastVerifiedOffset), reason)
+	if t.method == MethodFast {
+		summary = fmt.Sprintf("Stopped with %s bytes written in the active pass (read-back skipped): %s", formatUintComma(progOffset), reason)
+	}
 	return WipeResult{
 		Method:             t.method,
 		Outcome:            OutcomeInconclusive,
 		Headline:           headline,
-		Summary:            fmt.Sprintf("Stopped with %s bytes verified in the active pass: %s", formatUintComma(lastVerifiedOffset), reason),
+		Summary:            summary,
 		StartedAt:          t.startedAt,
 		EndedAt:            endedAt,
 		Passes:             clonePasses(t.passes),
@@ -537,11 +588,23 @@ func nonNegativeDuration(d time.Duration) time.Duration {
 	return d
 }
 
-func formatOverwriteVerificationScope(media discovery.MediaType, sizeBytes uint64, sectorBytes uint32) string {
+func formatOverwriteVerificationScope(method WipeMethod, media discovery.MediaType, sizeBytes uint64, sectorBytes uint32) string {
 	totalSectors := sizeBytes / uint64(sectorBytes)
 	maxLBA := uint64(0)
 	if totalSectors > 0 {
 		maxLBA = totalSectors - 1
+	}
+	if method == MethodFast {
+		if media == discovery.MediaRemovableFlash {
+			return fmt.Sprintf(
+				"No read-back verification was performed. One pass of 0x00 was written and flushed across the host-addressable area, LBA 0 to %s. Removable flash wear leveling, spare blocks, and remapped areas are not accessible to host overwrite.",
+				formatUintComma(maxLBA),
+			)
+		}
+		return fmt.Sprintf(
+			"No read-back verification was performed. One pass of 0x00 was written and flushed across the host-addressable area, LBA 0 to %s. Remapped sectors and host-protected areas are not accessible to the tool.",
+			formatUintComma(maxLBA),
+		)
 	}
 	if media == discovery.MediaRemovableFlash {
 		return fmt.Sprintf(

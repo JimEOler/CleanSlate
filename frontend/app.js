@@ -708,11 +708,14 @@ function renderPassNode(pass, index, total, method, progress) {
       ? Math.max(0, Math.min(100, Number(progress.PassPercent) || 0))
       : 0;
 
+  const isFast = method === 'fast';
   let rightText = 'Waiting';
   if (st === 'completed') {
-    rightText = `Written and verified · ${formatDuration((pass.Duration || 0) / 1e9)}`;
+    rightText = isFast
+      ? `Written and flushed · ${formatDuration((pass.Duration || 0) / 1e9)}`
+      : `Written and verified · ${formatDuration((pass.Duration || 0) / 1e9)}`;
   } else if (st === 'writing' || st === 'verifying') {
-    const phase = st === 'verifying' ? 'verifying' : 'writing and verifying';
+    const phase = isFast ? 'writing (no read-back)' : (st === 'verifying' ? 'verifying' : 'writing and verifying');
     rightText = `${Math.floor(passPct)}% · ${phase}`;
   } else if (st === 'failed') {
     rightText = 'Failed';
@@ -730,7 +733,9 @@ function renderPassNode(pass, index, total, method, progress) {
   const showStats = st !== 'pending' || pass.BytesWritten > 0 || pass.BytesVerified > 0;
   const mismatchLabel = pass.Mismatches === 1 ? 'mismatch' : 'mismatches';
   const statsLine = showStats
-    ? `<div class="timeline-sub">${escapeHtml(`${formatBytes(pass.BytesWritten, true)} written · ${formatBytes(pass.BytesVerified, true)} read back · ${formatNumber(pass.Mismatches)} ${mismatchLabel}`)}</div>`
+    ? (isFast
+      ? `<div class="timeline-sub">${escapeHtml(`${formatBytes(pass.BytesWritten, true)} written · read-back skipped`)}</div>`
+      : `<div class="timeline-sub">${escapeHtml(`${formatBytes(pass.BytesWritten, true)} written · ${formatBytes(pass.BytesVerified, true)} read back · ${formatNumber(pass.Mismatches)} ${mismatchLabel}`)}</div>`)
     : '';
 
   return `

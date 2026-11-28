@@ -824,7 +824,7 @@ func (a *App) runtime() RuntimeBridge {
 
 func validateMethodForDrive(drive discovery.DriveInfo, method wipeengine.WipeMethod) error {
 	switch method {
-	case wipeengine.MethodLevel1, wipeengine.MethodLevel2:
+	case wipeengine.MethodFast, wipeengine.MethodLevel1, wipeengine.MethodLevel2:
 		if drive.Eligibility != discovery.EligibleOverwrite {
 			return fmt.Errorf("overwrite method %q is not permitted for drive %d (%s)", method, drive.DiskNumber, drive.Eligibility)
 		}

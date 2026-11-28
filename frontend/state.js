@@ -1,4 +1,5 @@
 const EFFECTIVE_OVERWRITE_BPS = 77_500_000;
+const EFFECTIVE_FAST_WIPE_BPS = 200_000_000;
 
 export const STEP_NAMES = ['Target', 'Method', 'Confirm', 'Wipe', 'Report'];
 
@@ -112,14 +113,15 @@ export function formatThroughput(bps) {
   return `${Math.round(bps)} B/s`;
 }
 
-export function estimateOverwriteSeconds(capacityBytes, passes) {
+export function estimateOverwriteSeconds(capacityBytes, passes, fast = false) {
   if (!Number.isFinite(capacityBytes) || capacityBytes <= 0) {
     return 0;
   }
   if (!Number.isFinite(passes) || passes <= 0) {
     return 0;
   }
-  return Math.max(1, Math.round((capacityBytes * passes) / EFFECTIVE_OVERWRITE_BPS));
+  const bps = fast ? EFFECTIVE_FAST_WIPE_BPS : EFFECTIVE_OVERWRITE_BPS;
+  return Math.max(1, Math.round((capacityBytes * passes) / bps));
 }
 
 export function displaySerial(drive) {
@@ -147,6 +149,8 @@ export function sanitizeMethodLabel(method) {
 
 export function methodDisplayTitle(method) {
   switch (method) {
+    case 'fast':
+      return 'Fast wipe · Single-pass overwrite (no read-back)';
     case 'level1':
       return 'Level 1 · Single-pass overwrite';
     case 'level2':
@@ -215,10 +219,21 @@ export function deriveMethodCards(drive) {
     ? 'Host-addressable LBAs only: wear-leveled and spare flash blocks outside host-visible LBAs cannot be accessed or verified.'
     : '';
 
-  const l1Seconds = estimateOverwriteSeconds(capacityBytes, 1);
-  const l2Seconds = estimateOverwriteSeconds(capacityBytes, 3);
+  const fastSeconds = estimateOverwriteSeconds(capacityBytes, 1, true);
+  const l1Seconds = estimateOverwriteSeconds(capacityBytes, 1, false);
+  const l2Seconds = estimateOverwriteSeconds(capacityBytes, 3, false);
 
   return [
+    {
+      id: 'fast',
+      title: 'Fast wipe · Single-pass overwrite (no read-back)',
+      description: 'One pass of 0x00 across the addressable area, flushed at completion. Skips read-back verification for faster wiping (~2–4× faster).',
+      passesText: overwriteEligible ? '1 pass (fast)' : 'Unavailable',
+      etaText: overwriteEligible ? formatApproxDuration(fastSeconds) : '',
+      note: flashOverwriteNote,
+      enabled: overwriteEligible,
+      disabledReason: overwriteDisabledReason,
+    },
     {
       id: 'level1',
       title: 'Level 1 · Single-pass overwrite',
@@ -254,6 +269,10 @@ export function deriveMethodCards(drive) {
 
 export function defaultMethodForDrive(drive) {
   const cards = deriveMethodCards(drive);
+  const verifiedDefault = cards.find((card) => card.enabled && card.id === 'level1');
+  if (verifiedDefault) {
+    return verifiedDefault.id;
+  }
   const firstEnabled = cards.find((card) => card.enabled);
   return firstEnabled ? firstEnabled.id : '';
 }
@@ -554,18 +573,25 @@ export function summarizePasses(res) {
   if (passes.length === 0) {
     return `${Math.round(res.ProgressPercent || 0)}%`;
   }
+  const isFast = res.Method === 'fast';
   const completedCount = passes.filter((p) => (p.State || '').toLowerCase() === 'completed').length;
   if (res.Outcome === 'completed') {
-    return `${completedCount} of ${passes.length} written and verified`;
+    return isFast
+      ? `${completedCount} of ${passes.length} written and flushed (read-back skipped)`
+      : `${completedCount} of ${passes.length} written and verified`;
   }
   const active = passes.find((p) => {
     const s = (p.State || '').toLowerCase();
     return s === 'failed' || s === 'inconclusive' || s === 'writing' || s === 'verifying';
   });
   if (active) {
-    return `${completedCount} pass(es) verified · stopped in ${active.Name} (${Math.round(res.ProgressPercent || 0)}% overall)`;
+    return isFast
+      ? `Stopped in ${active.Name} (${Math.round(res.ProgressPercent || 0)}% written, read-back skipped)`
+      : `${completedCount} pass(es) verified · stopped in ${active.Name} (${Math.round(res.ProgressPercent || 0)}% overall)`;
   }
-  return `${completedCount} of ${passes.length} pass(es) verified`;
+  return isFast
+    ? `${completedCount} of ${passes.length} pass(es) completed (read-back skipped)`
+    : `${completedCount} of ${passes.length} pass(es) verified`;
 }
 
 export function buildResultFacts(res) {
@@ -602,7 +628,22 @@ export function buildResultFacts(res) {
     { k: res?.Method === 'native_sanitize' ? 'Sanitize detail' : 'Passes', v: summarizePasses(res) },
   ];
 
-  if (res?.Method !== 'native_sanitize') {
+  if (res?.Method === 'fast') {
+    facts.push({ k: 'Read-back verification', v: 'Skipped (Fast wipe)' });
+    if (hasFailedLocation) {
+      const loc = [];
+      if (res?.FailedOffset !== null && res?.FailedOffset !== undefined) {
+        loc.push(`offset ${formatNumber(res.FailedOffset)} bytes (${formatBytes(res.FailedOffset, true)})`);
+      }
+      if (res?.FailedLBA !== null && res?.FailedLBA !== undefined) {
+        loc.push(`LBA ${formatNumber(res.FailedLBA)}`);
+      }
+      if (res?.FailedChunk !== null && res?.FailedChunk !== undefined) {
+        loc.push(`chunk ${formatNumber(res.FailedChunk)}`);
+      }
+      facts.push({ k: 'Failure location', v: loc.join(', ') });
+    }
+  } else if (res?.Method !== 'native_sanitize') {
     facts.push({ k: 'Read-back mismatches', v: mismatchText });
     if (mismatches === 0 && hasFailedLocation) {
       const loc = [];

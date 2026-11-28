@@ -1709,3 +1709,56 @@ func TestApp_RemovableUSBFlashAcceptsLevel1SafetyChecksAndStartWipe(t *testing.T
 		t.Fatalf("expected removable flash wear-leveling caveat in report:\n%s", payload.Report.PlainText)
 	}
 }
+
+func TestApp_FastWipeCompletesWithSkippedReadBack(t *testing.T) {
+	disk := discovery.DriveInfo{
+		DiskNumber:          1,
+		DevicePath:          `\\.\PHYSICALDRIVE1`,
+		LogicalSectorBytes:  512,
+		PhysicalSectorBytes: 512,
+		IsUSB:               true,
+		IsRemovable:         true,
+		Identity: discovery.StableIdentity{
+			Model:         "Generic Physical Disk",
+			Serial:        "047902743090",
+			CapacityBytes: 4096,
+			Bus:           discovery.BusUSB,
+			Media:         discovery.MediaRemovableFlash,
+		},
+		Eligibility: discovery.EligibleOverwrite,
+		StatusLabel: "Eligible · overwrite (USB flash)",
+	}
+	raw := newFakeRawDisk(4096, 512)
+	app, _, _, _, _, rt := newTestFixture(disk, raw)
+
+	if _, err := app.ScanDrives(); err != nil {
+		t.Fatalf("ScanDrives failed: %v", err)
+	}
+	pf, err := app.RunSafetyChecks(1, wipeengine.MethodFast)
+	if err != nil || !pf.Passed {
+		t.Fatalf("RunSafetyChecks(MethodFast) = (%+v, %v), want passed", pf, err)
+	}
+	if err := app.StartWipe(StartWipeRequest{
+		DiskNumber:              1,
+		Method:                  wipeengine.MethodFast,
+		ConfirmModel:            disk.Identity.Model,
+		ConfirmCapacityBytes:    disk.Identity.CapacityBytes,
+		ConfirmSerialOrUniqueID: disk.Identity.DisplaySerial(),
+		Confirmed:               true,
+	}); err != nil {
+		t.Fatalf("StartWipe(MethodFast) failed: %v", err)
+	}
+
+	var payload WipeCompletePayload
+	select {
+	case payload = <-rt.completeCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for wipe:complete")
+	}
+	if payload.Result.Outcome != wipeengine.OutcomeCompleted {
+		t.Fatalf("Outcome = %q, want completed (err=%q)", payload.Result.Outcome, payload.Result.ErrMessage)
+	}
+	if !strings.Contains(payload.Report.PlainText, "No read-back verification was performed") {
+		t.Fatalf("expected no-read-back disclaimer in report:\n%s", payload.Report.PlainText)
+	}
+}
