@@ -543,6 +543,191 @@ func TestWindowsSources_ParseVolumeTargetSpec(t *testing.T) {
 	if ntDev != "" || fsPath != `\\?\Volume{11111111-1111-1111-1111-111111111111}\` {
 		t.Fatalf("got (%q, %q), want (\"\", \\\\?\\Volume{11111111-1111-1111-1111-111111111111}\\)", ntDev, fsPath)
 	}
+
+	ntDev, fsPath = parseVolumeTargetSpec(`\\?\Volume{11111111-1111-1111-1111-111111111111}\pagefile.sys`)
+	if ntDev != "" || fsPath != `\\?\Volume{11111111-1111-1111-1111-111111111111}\` {
+		t.Fatalf("win32 volume subpath got (%q, %q), want (\"\", \\\\?\\Volume{11111111-1111-1111-1111-111111111111}\\)", ntDev, fsPath)
+	}
+
+	ntDev, fsPath = parseVolumeTargetSpec(`\\?\Volume{11111111-1111-1111-1111-111111111111}`)
+	if ntDev != "" || fsPath != `\\?\Volume{11111111-1111-1111-1111-111111111111}\` {
+		t.Fatalf("win32 volume without slash got (%q, %q)", ntDev, fsPath)
+	}
+
+	ntDev, fsPath = parseVolumeTargetSpec(`\??\GLOBALROOT\Device\HarddiskVolume3\pagefile.sys`)
+	if ntDev != `\Device\HarddiskVolume3` || fsPath != "" {
+		t.Fatalf("\\??\\GLOBALROOT got (%q, %q), want (\\Device\\HarddiskVolume3, \"\")", ntDev, fsPath)
+	}
+
+	ntDev, fsPath = parseVolumeTargetSpec(`\\?\GLOBALROOT\Device\HarddiskVolume1`)
+	if ntDev != `\Device\HarddiskVolume1` || fsPath != "" {
+		t.Fatalf("\\\\?\\GLOBALROOT got (%q, %q), want (\\Device\\HarddiskVolume1, \"\")", ntDev, fsPath)
+	}
+
+	ntDev, fsPath = parseVolumeTargetSpec(`\\?\GLOBALROOT\??\Volume{11111111-1111-1111-1111-111111111111}\MEMORY.DMP`)
+	if ntDev != "" || fsPath != `\\?\Volume{11111111-1111-1111-1111-111111111111}\` {
+		t.Fatalf("nested GLOBALROOT volume got (%q, %q)", ntDev, fsPath)
+	}
+
+	ntDev, fsPath = parseVolumeTargetSpec(`\\?\C:\pagefile.sys`)
+	if ntDev != "" || fsPath != `C:\pagefile.sys` {
+		t.Fatalf("win32 drive path got (%q, %q), want (\"\", C:\\pagefile.sys)", ntDev, fsPath)
+	}
+}
+
+func TestWindowsSources_ReadCrashDumpTargetsFailClosed(t *testing.T) {
+	t.Run("crash_dump_enabled_registry_error_records_issue", func(t *testing.T) {
+		snap := TopologySnapshot{HiberOrDumpDisks: make(map[uint32]string)}
+		var issues []error
+		readCrashDumpTargetsWith(
+			&snap,
+			func(string) (uint64, bool, error) { return 0, false, errors.New("reg read denied") },
+			func(string) (string, bool, error) { return "", false, nil },
+			func(string) ([]uint32, error) { return nil, nil },
+			func(err error) { issues = append(issues, err) },
+		)
+		if len(issues) != 1 || !strings.Contains(issues[0].Error(), "CrashDumpEnabled") {
+			t.Fatalf("issues = %v, want CrashDumpEnabled error", issues)
+		}
+	})
+
+	t.Run("crash_dump_disabled_skips_targets", func(t *testing.T) {
+		snap := TopologySnapshot{HiberOrDumpDisks: make(map[uint32]string)}
+		var issues []error
+		calledTargetRead := false
+		readCrashDumpTargetsWith(
+			&snap,
+			func(string) (uint64, bool, error) { return 0, true, nil },
+			func(string) (string, bool, error) {
+				calledTargetRead = true
+				return "", false, errors.New("should not read")
+			},
+			func(string) ([]uint32, error) { return nil, nil },
+			func(err error) { issues = append(issues, err) },
+		)
+		if calledTargetRead || len(issues) != 0 {
+			t.Fatalf("calledTargetRead=%v issues=%v, want false and empty", calledTargetRead, issues)
+		}
+	})
+
+	t.Run("dumpfile_read_error_and_unresolved_dedicated_dump_record_issues", func(t *testing.T) {
+		snap := TopologySnapshot{HiberOrDumpDisks: make(map[uint32]string)}
+		var issues []error
+		readCrashDumpTargetsWith(
+			&snap,
+			func(string) (uint64, bool, error) { return 7, true, nil },
+			func(name string) (string, bool, error) {
+				if name == "DumpFile" {
+					return "", false, errors.New("corrupt REG_EXPAND_SZ")
+				}
+				return `D:\dedicateddump.sys`, true, nil
+			},
+			func(spec string) ([]uint32, error) {
+				return nil, errors.New("volume unmapped")
+			},
+			func(err error) { issues = append(issues, err) },
+		)
+		if len(issues) != 2 {
+			t.Fatalf("len(issues) = %d (%v), want 2", len(issues), issues)
+		}
+	})
+
+	t.Run("absent_values_and_resolved_dumpfile_succeed", func(t *testing.T) {
+		snap := TopologySnapshot{HiberOrDumpDisks: make(map[uint32]string)}
+		var issues []error
+		readCrashDumpTargetsWith(
+			&snap,
+			func(string) (uint64, bool, error) { return 0, false, nil },
+			func(name string) (string, bool, error) {
+				if name == "DumpFile" {
+					return `E:\MEMORY.DMP`, true, nil
+				}
+				return "", false, nil
+			},
+			func(spec string) ([]uint32, error) { return []uint32{2}, nil },
+			func(err error) { issues = append(issues, err) },
+		)
+		if len(issues) != 0 {
+			t.Fatalf("unexpected issues: %v", issues)
+		}
+		if _, ok := snap.HiberOrDumpDisks[2]; !ok {
+			t.Fatalf("Disk 2 not marked in HiberOrDumpDisks: %v", snap.HiberOrDumpDisks)
+		}
+	})
+}
+
+func TestWindowsSources_MatchWinRELedgerDuplicateGPTGUID(t *testing.T) {
+	const dupGUID = "1C0DD982-7F09-4700-91CC-D022CD0FC638"
+
+	t.Run("duplicate_disk_guid_narrows_by_offset_without_overwriting_disk0", func(t *testing.T) {
+		wmi := &wmiTopologyResult{
+			diskGUIDToNum: map[string][]uint32{
+				dupGUID: {0, 2}, // Cloned foreign GPT disk 2 appended after active OS disk 0
+			},
+			partOffsets: map[uint32]map[uint64]struct{}{
+				0: {255325110272: {}},
+				2: {1048576: {}},
+			},
+		}
+		got := matchWinRELedger(winRELocation{
+			Path:   `\Recovery\WindowsRE`,
+			Offset: 255325110272,
+			GUID:   "{" + dupGUID + "}",
+		}, wmi)
+		if len(got) != 1 || got[0] != 0 {
+			t.Fatalf("got %v, want [0]", got)
+		}
+	})
+
+	t.Run("duplicate_partition_guid_with_identical_offset_protects_all_candidates", func(t *testing.T) {
+		wmi := &wmiTopologyResult{
+			partGUIDToDisk: map[string][]uint32{
+				dupGUID: {0, 2},
+			},
+			partOffsets: map[uint32]map[uint64]struct{}{
+				0: {255325110272: {}},
+				2: {255325110272: {}},
+			},
+		}
+		got := matchWinRELedger(winRELocation{
+			Path:   `\Recovery\WindowsRE`,
+			Offset: 255325110272,
+			GUID:   "{" + dupGUID + "}",
+		}, wmi)
+		if len(got) != 2 || got[0] != 0 || got[1] != 2 {
+			t.Fatalf("got %v, want [0 2]", got)
+		}
+	})
+}
+
+func TestWindowsSources_ClassifyVolumeDriveTypeUnletteredOptical(t *testing.T) {
+	volGUID := `\\?\Volume{55555555-5555-5555-5555-555555555555}\`
+
+	dt := classifyVolumeDriveType(
+		volGUID,
+		nil,
+		func(string) uint32 { return windows.DRIVE_NO_ROOT_DIR },
+		func(string) []string { return []string{`\Device\CdRom0`} },
+	)
+	if dt != windows.DRIVE_CDROM {
+		t.Fatalf("unlettered optical driveType = %d, want DRIVE_CDROM (%d)", dt, windows.DRIVE_CDROM)
+	}
+	if !isBenignVolumeError(dt, windows.ERROR_NOT_READY) {
+		t.Fatalf("unlettered CdRom0 error should classify as benign")
+	}
+
+	dtFixedUnknown := classifyVolumeDriveType(
+		volGUID,
+		nil,
+		func(string) uint32 { return windows.DRIVE_NO_ROOT_DIR },
+		func(string) []string { return []string{`\Device\HarddiskVolume4`} },
+	)
+	if dtFixedUnknown != windows.DRIVE_UNKNOWN {
+		t.Fatalf("unlettered HarddiskVolume4 driveType = %d, want DRIVE_UNKNOWN", dtFixedUnknown)
+	}
+	if isBenignVolumeError(dtFixedUnknown, windows.ERROR_ACCESS_DENIED) {
+		t.Fatalf("unlettered HarddiskVolume4 error must NOT classify as benign")
+	}
 }
 
 func TestWindowsSources_VariantArrayHelpers(t *testing.T) {

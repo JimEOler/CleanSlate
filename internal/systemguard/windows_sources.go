@@ -231,7 +231,7 @@ func (s *windowsTopologySource) Snapshot(ctx context.Context) (TopologySnapshot,
 		}
 	}
 
-	readCrashDumpTargets(&snap, guidToDisks, ntDeviceToDisks, mountToDisks)
+	readCrashDumpTargets(&snap, guidToDisks, ntDeviceToDisks, mountToDisks, recordIssue)
 
 	// 3. Storage WMI: MSFT_Disk, MSFT_PhysicalDisk, MSFT_Partition.
 	wmiInfo, wmiErr := collectWMITopology(ctx)
@@ -315,24 +315,60 @@ func isDiskProtectedInSnapshot(dn uint32, snap TopologySnapshot, spanned map[uin
 	return false
 }
 
+type regUint64Reader func(name string) (uint64, bool, error)
+type regStringReader func(name string) (string, bool, error)
+type targetResolverFn func(rawSpec string) ([]uint32, error)
+
 func readCrashDumpTargets(
 	snap *TopologySnapshot,
 	guidToDisks map[string][]uint32,
 	ntDeviceToDisks map[string][]uint32,
 	mountToDisks map[string][]uint32,
+	recordIssue func(error),
 ) {
 	const crashKey = `SYSTEM\CurrentControlSet\Control\CrashControl`
-	if enabled, ok, err := readRegistryUint64(registry.LOCAL_MACHINE, crashKey, "CrashDumpEnabled"); err == nil && ok && enabled == 0 {
+	readCrashDumpTargetsWith(
+		snap,
+		func(name string) (uint64, bool, error) {
+			return readRegistryUint64(registry.LOCAL_MACHINE, crashKey, name)
+		},
+		func(name string) (string, bool, error) {
+			return readRegistryExpandedString(registry.LOCAL_MACHINE, crashKey, name)
+		},
+		func(rawSpec string) ([]uint32, error) {
+			return resolveTargetSpecToDisks(rawSpec, guidToDisks, ntDeviceToDisks, mountToDisks)
+		},
+		recordIssue,
+	)
+}
+
+func readCrashDumpTargetsWith(
+	snap *TopologySnapshot,
+	readUint64 regUint64Reader,
+	readExpanded regStringReader,
+	resolveTarget targetResolverFn,
+	recordIssue func(error),
+) {
+	const crashKey = `SYSTEM\CurrentControlSet\Control\CrashControl`
+	enabled, ok, err := readUint64("CrashDumpEnabled")
+	if err != nil {
+		recordIssue(fmt.Errorf("read HKLM\\%s\\CrashDumpEnabled: %w", crashKey, err))
+	} else if ok && enabled == 0 {
 		return
 	}
 
 	for _, valueName := range []string{"DumpFile", "DedicatedDumpFile"} {
-		rawPath, ok, err := readRegistryExpandedString(registry.LOCAL_MACHINE, crashKey, valueName)
-		if err != nil || !ok || strings.TrimSpace(rawPath) == "" {
+		rawPath, ok, err := readExpanded(valueName)
+		if err != nil {
+			recordIssue(fmt.Errorf("read HKLM\\%s\\%s: %w", crashKey, valueName, err))
 			continue
 		}
-		disks, resErr := resolveTargetSpecToDisks(rawPath, guidToDisks, ntDeviceToDisks, mountToDisks)
+		if !ok || strings.TrimSpace(rawPath) == "" {
+			continue
+		}
+		disks, resErr := resolveTarget(rawPath)
 		if resErr != nil {
+			recordIssue(fmt.Errorf("resolve crash dump target %s (%q): %w", valueName, rawPath, resErr))
 			continue
 		}
 		for _, dn := range disks {
@@ -379,21 +415,41 @@ func decodeUTF16MultiString(buf []uint16) []string {
 	return out
 }
 
+func getDriveTypeByPath(path string) uint32 {
+	ptr, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return windows.DRIVE_UNKNOWN
+	}
+	return windows.GetDriveType(ptr)
+}
+
 func resolveVolumeDriveType(volGUID string, mountPoints []string) uint32 {
-	if ptr, err := windows.UTF16PtrFromString(volGUID); err == nil {
-		dt := windows.GetDriveType(ptr)
-		if dt != windows.DRIVE_UNKNOWN && dt != windows.DRIVE_NO_ROOT_DIR {
+	return classifyVolumeDriveType(volGUID, mountPoints, getDriveTypeByPath, queryVolumeNTDevices)
+}
+
+func classifyVolumeDriveType(
+	volGUID string,
+	mountPoints []string,
+	getDriveType func(string) uint32,
+	queryNTDevices func(string) []string,
+) uint32 {
+	if getDriveType != nil {
+		if dt := getDriveType(volGUID); dt != windows.DRIVE_UNKNOWN && dt != windows.DRIVE_NO_ROOT_DIR {
 			return dt
 		}
-	}
-	for _, mp := range mountPoints {
-		if !strings.HasSuffix(mp, `\`) {
-			mp += `\`
-		}
-		if ptr, err := windows.UTF16PtrFromString(mp); err == nil {
-			dt := windows.GetDriveType(ptr)
-			if dt != windows.DRIVE_UNKNOWN && dt != windows.DRIVE_NO_ROOT_DIR {
+		for _, mp := range mountPoints {
+			if !strings.HasSuffix(mp, `\`) {
+				mp += `\`
+			}
+			if dt := getDriveType(mp); dt != windows.DRIVE_UNKNOWN && dt != windows.DRIVE_NO_ROOT_DIR {
 				return dt
+			}
+		}
+	}
+	if queryNTDevices != nil {
+		for _, dev := range queryNTDevices(volGUID) {
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(dev)), `\device\cdrom`) {
+				return windows.DRIVE_CDROM
 			}
 		}
 	}
@@ -603,8 +659,31 @@ func parseVolumeTargetSpec(raw string) (ntDevice string, fsPath string) {
 	if s == "" {
 		return "", ""
 	}
-	if strings.HasPrefix(s, `\??\`) {
-		s = strings.TrimPrefix(s, `\??\`)
+
+	// PagingFiles format may append "<minMB> <maxMB>"; strip two trailing integer fields if present.
+	fields := strings.Fields(s)
+	if len(fields) >= 3 {
+		if _, err1 := strconv.ParseUint(fields[len(fields)-1], 10, 64); err1 == nil {
+			if _, err2 := strconv.ParseUint(fields[len(fields)-2], 10, 64); err2 == nil {
+				s = strings.Join(fields[:len(fields)-2], " ")
+			}
+		}
+	}
+
+	for pass := 0; pass < 3; pass++ {
+		lower := strings.ToLower(s)
+		switch {
+		case strings.HasPrefix(lower, `\??\globalroot\`):
+			s = s[len(`\??\globalroot`):]
+		case strings.HasPrefix(lower, `\\?\globalroot\`):
+			s = s[len(`\\?\globalroot`):]
+		case strings.HasPrefix(s, `\??\`):
+			s = s[len(`\??\`):]
+		case strings.HasPrefix(s, `\\?\`):
+			s = s[len(`\\?\`):]
+		default:
+			pass = 3
+		}
 	}
 
 	lower := strings.ToLower(s)
@@ -628,15 +707,6 @@ func parseVolumeTargetSpec(raw string) (ntDevice string, fsPath string) {
 		return "", `\\?\` + s + `\`
 	}
 
-	// PagingFiles format may append "<minMB> <maxMB>"; strip two trailing integer fields if present.
-	fields := strings.Fields(s)
-	if len(fields) >= 3 {
-		if _, err1 := strconv.ParseUint(fields[len(fields)-1], 10, 64); err1 == nil {
-			if _, err2 := strconv.ParseUint(fields[len(fields)-2], 10, 64); err2 == nil {
-				s = strings.Join(fields[:len(fields)-2], " ")
-			}
-		}
-	}
 	return "", s
 }
 
@@ -787,31 +857,40 @@ func parseReAgentXML(data []byte) (winRELocation, bool, error) {
 func matchWinRELedger(loc winRELocation, wmi *wmiTopologyResult) []uint32 {
 	norm := normalizeGUID(loc.GUID)
 	if norm != "" && norm != "00000000-0000-0000-0000-000000000000" {
-		if dn, ok := wmi.diskGUIDToNum[norm]; ok {
-			return []uint32{dn}
+		if candidates := wmi.diskGUIDToNum[norm]; len(candidates) > 0 {
+			return narrowCandidatesByOffset(candidates, loc.Offset, wmi)
 		}
-		if dn, ok := wmi.partGUIDToDisk[norm]; ok {
-			return []uint32{dn}
+		if candidates := wmi.partGUIDToDisk[norm]; len(candidates) > 0 {
+			return narrowCandidatesByOffset(candidates, loc.Offset, wmi)
 		}
 	}
 
 	if sigStr := strings.TrimSpace(loc.ID); sigStr != "" && sigStr != "0" {
 		if sig, err := strconv.ParseUint(sigStr, 0, 32); err == nil && sig > 0 {
 			if candidates := wmi.diskSigToNum[uint32(sig)]; len(candidates) > 0 {
-				var matched []uint32
-				for _, dn := range candidates {
-					if loc.Offset == 0 || wmi.hasPartitionOffset(dn, loc.Offset) {
-						matched = append(matched, dn)
-					}
-				}
-				if len(matched) > 0 {
-					return uniqueSortedUint32s(matched)
-				}
-				return uniqueSortedUint32s(candidates)
+				return narrowCandidatesByOffset(candidates, loc.Offset, wmi)
 			}
 		}
 	}
 	return nil
+}
+
+func narrowCandidatesByOffset(candidates []uint32, offset uint64, wmi *wmiTopologyResult) []uint32 {
+	if len(candidates) == 0 {
+		return nil
+	}
+	if offset > 0 {
+		var matched []uint32
+		for _, dn := range candidates {
+			if wmi.hasPartitionOffset(dn, offset) {
+				matched = append(matched, dn)
+			}
+		}
+		if len(matched) > 0 {
+			return uniqueSortedUint32s(matched)
+		}
+	}
+	return uniqueSortedUint32s(candidates)
 }
 
 func normalizeGUID(raw string) string {
@@ -826,8 +905,8 @@ type wmiTopologyResult struct {
 	activeBoot       map[uint32]string
 	dynamicOrPool    map[uint32]string
 	candidateForeign map[uint32][]string
-	diskGUIDToNum    map[string]uint32
-	partGUIDToDisk   map[string]uint32
+	diskGUIDToNum    map[string][]uint32
+	partGUIDToDisk   map[string][]uint32
 	diskSigToNum     map[uint32][]uint32
 	partOffsets      map[uint32]map[uint64]struct{}
 }
@@ -844,8 +923,8 @@ func collectWMITopology(ctx context.Context) (*wmiTopologyResult, error) {
 		activeBoot:       make(map[uint32]string),
 		dynamicOrPool:    make(map[uint32]string),
 		candidateForeign: make(map[uint32][]string),
-		diskGUIDToNum:    make(map[string]uint32),
-		partGUIDToDisk:   make(map[string]uint32),
+		diskGUIDToNum:    make(map[string][]uint32),
+		partGUIDToDisk:   make(map[string][]uint32),
 		diskSigToNum:     make(map[uint32][]uint32),
 		partOffsets:      make(map[uint32]map[uint64]struct{}),
 	}
@@ -878,7 +957,7 @@ func collectWMITopology(ctx context.Context) (*wmiTopologyResult, error) {
 				}
 				if guid, ok := wmiGetString(item, "Guid"); ok {
 					if norm := normalizeGUID(guid); norm != "" && norm != "00000000-0000-0000-0000-000000000000" {
-						res.diskGUIDToNum[norm] = num
+						res.diskGUIDToNum[norm] = append(res.diskGUIDToNum[norm], num)
 					}
 				}
 				if sig, ok := wmiGetUint32(item, "Signature"); ok && sig != 0 {
@@ -943,7 +1022,7 @@ func collectWMITopology(ctx context.Context) (*wmiTopologyResult, error) {
 
 				if guid, ok := wmiGetString(item, "Guid"); ok {
 					if norm := normalizeGUID(guid); norm != "" && norm != "00000000-0000-0000-0000-000000000000" {
-						res.partGUIDToDisk[norm] = dn
+						res.partGUIDToDisk[norm] = append(res.partGUIDToDisk[norm], dn)
 					}
 				}
 				if off, ok := wmiGetUint64(item, "Offset"); ok {
