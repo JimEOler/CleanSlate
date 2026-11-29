@@ -325,7 +325,11 @@ func validateOverwriteInputs(
 
 	chunkSize := requestedChunk
 	if chunkSize <= 0 {
-		chunkSize = DefaultChunkSize
+		if method == MethodFast {
+			chunkSize = DefaultFastChunkSize
+		} else {
+			chunkSize = DefaultChunkSize
+		}
 		if uint64(chunkSize) > uint64(sectorBytes) {
 			chunkSize = (chunkSize / int(sectorBytes)) * int(sectorBytes)
 		}

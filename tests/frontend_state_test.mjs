@@ -435,10 +435,12 @@ test('deriveMethodCards enables fast, level1, and level2 for Removable Flash wit
 
   assert.equal(fast.enabled, true);
   assert.equal(fast.passesText, '1 pass (fast)');
+  assert.match(fast.etaText, /about \d+ m/);
   assert.match(fast.note, /wear-leveled/i);
 
   assert.equal(l1.enabled, true);
   assert.equal(l1.passesText, '1 pass');
+  assert.match(l1.etaText, /about \d+ m/);
   assert.match(l1.note, /wear-leveled/i);
 
   assert.equal(l2.enabled, true);

@@ -498,7 +498,11 @@ func (a *App) StartWipe(req StartWipeRequest) error {
 		Confirmed:        req.Confirmed,
 	}
 
-	target, err := auth.AuthorizeAndOpen(a.baseContext(), selected, confirm, existingLease)
+	authCtx := a.baseContext()
+	if req.Method == wipeengine.MethodFast {
+		authCtx = wipeengine.WithWriteThroughDisabled(authCtx)
+	}
+	target, err := auth.AuthorizeAndOpen(authCtx, selected, confirm, existingLease)
 	if err != nil {
 		return abortStart(err)
 	}
@@ -863,7 +867,7 @@ func (rawDiskOpener) OpenAndVerify(ctx context.Context, devicePath string, expec
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	disk, err := wipeengine.OpenRawDiskWindows(devicePath, expected)
+	disk, err := wipeengine.OpenRawDiskWindowsWithOptions(devicePath, expected, !wipeengine.WriteThroughDisabled(ctx))
 	if err != nil {
 		if disk != nil {
 			_ = disk.Close()

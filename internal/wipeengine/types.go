@@ -3,6 +3,7 @@
 package wipeengine
 
 import (
+	"context"
 	"errors"
 	"io"
 	"time"
@@ -11,8 +12,11 @@ import (
 )
 
 const (
-	// DefaultChunkSize is the default 1 MiB transfer unit for unbuffered I/O.
+	// DefaultChunkSize is the default 1 MiB transfer unit for verified unbuffered I/O.
 	DefaultChunkSize = 1 << 20
+
+	// DefaultFastChunkSize is the default 4 MiB transfer unit for Fast wipe (reduces syscall & USB transfer overhead).
+	DefaultFastChunkSize = 4 << 20
 
 	// DefaultProgressInterval is the default throttle interval between live progress updates.
 	DefaultProgressInterval = 250 * time.Millisecond
@@ -20,8 +24,29 @@ const (
 	// DefaultSanitizeTimeoutSeconds is passed to Windows IOCTL_STORAGE_REINITIALIZE_MEDIA for NVMe.
 	DefaultSanitizeTimeoutSeconds uint32 = 3600
 
-	throughputWindow = 10 * time.Second
+	throughputWindow = 30 * time.Second
 )
+
+type writeThroughDisabledKey struct{}
+
+// WithWriteThroughDisabled returns a context instructing raw disk openers to omit
+// FILE_FLAG_WRITE_THROUGH (keeping FILE_FLAG_NO_BUFFERING + explicit end-of-pass Flush)
+// so Fast wipe avoids per-chunk USB/SCSI FUA stalls.
+func WithWriteThroughDisabled(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, writeThroughDisabledKey{}, true)
+}
+
+// WriteThroughDisabled reports whether ctx requests omitting FILE_FLAG_WRITE_THROUGH.
+func WriteThroughDisabled(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(writeThroughDisabledKey{}).(bool)
+	return v
+}
 
 // ErrDeviceDisconnected indicates the target drive was disconnected or disappeared
 // during I/O or device control execution.

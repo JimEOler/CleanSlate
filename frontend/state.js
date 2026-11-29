@@ -1,5 +1,9 @@
 const EFFECTIVE_OVERWRITE_BPS = 77_500_000;
-const EFFECTIVE_FAST_WIPE_BPS = 200_000_000;
+const EFFECTIVE_FAST_WIPE_BPS = 150_000_000;
+const EFFECTIVE_USB_HDD_OVERWRITE_BPS = 45_000_000;
+const EFFECTIVE_USB_HDD_FAST_BPS = 100_000_000;
+const EFFECTIVE_USB_FLASH_OVERWRITE_BPS = 8_000_000;
+const EFFECTIVE_USB_FLASH_FAST_BPS = 15_000_000;
 
 export const STEP_NAMES = ['Target', 'Method', 'Confirm', 'Wipe', 'Report'];
 
@@ -92,6 +96,12 @@ export function formatApproxDuration(seconds) {
   if (seconds < 3600) {
     return `about ${Math.max(1, Math.round(seconds / 60))} m`;
   }
+  const totalMins = Math.round(seconds / 60);
+  const hours = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  if (hours < 10 && mins >= 10) {
+    return `about ${hours} h ${mins} m`;
+  }
   return `about ${Math.max(1, Math.round(seconds / 3600))} h`;
 }
 
@@ -113,14 +123,23 @@ export function formatThroughput(bps) {
   return `${Math.round(bps)} B/s`;
 }
 
-export function estimateOverwriteSeconds(capacityBytes, passes, fast = false) {
+export function estimateOverwriteSeconds(capacityBytes, passes, fast = false, drive = null) {
   if (!Number.isFinite(capacityBytes) || capacityBytes <= 0) {
     return 0;
   }
   if (!Number.isFinite(passes) || passes <= 0) {
     return 0;
   }
-  const bps = fast ? EFFECTIVE_FAST_WIPE_BPS : EFFECTIVE_OVERWRITE_BPS;
+  const media = drive?.Identity?.Media || '';
+  const isUSB = Boolean(drive?.IsUSB || drive?.Identity?.Bus === 'USB');
+  let bps;
+  if (media === 'Removable Flash') {
+    bps = fast ? EFFECTIVE_USB_FLASH_FAST_BPS : EFFECTIVE_USB_FLASH_OVERWRITE_BPS;
+  } else if (isUSB) {
+    bps = fast ? EFFECTIVE_USB_HDD_FAST_BPS : EFFECTIVE_USB_HDD_OVERWRITE_BPS;
+  } else {
+    bps = fast ? EFFECTIVE_FAST_WIPE_BPS : EFFECTIVE_OVERWRITE_BPS;
+  }
   return Math.max(1, Math.round((capacityBytes * passes) / bps));
 }
 
@@ -219,9 +238,9 @@ export function deriveMethodCards(drive) {
     ? 'Host-addressable LBAs only: wear-leveled and spare flash blocks outside host-visible LBAs cannot be accessed or verified.'
     : '';
 
-  const fastSeconds = estimateOverwriteSeconds(capacityBytes, 1, true);
-  const l1Seconds = estimateOverwriteSeconds(capacityBytes, 1, false);
-  const l2Seconds = estimateOverwriteSeconds(capacityBytes, 3, false);
+  const fastSeconds = estimateOverwriteSeconds(capacityBytes, 1, true, drive);
+  const l1Seconds = estimateOverwriteSeconds(capacityBytes, 1, false, drive);
+  const l2Seconds = estimateOverwriteSeconds(capacityBytes, 3, false, drive);
 
   return [
     {

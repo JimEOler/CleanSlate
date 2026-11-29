@@ -964,7 +964,7 @@ func TestStorageDeviceIDPropertyAndVPD83AssociationFiltering(t *testing.T) {
 }
 
 func TestRunOverwrite_FastWipeWritesFullZeroPassFlushesOnceAndSkipsReadBack(t *testing.T) {
-	const diskSize = (2 * DefaultChunkSize) + (DefaultChunkSize / 2) // 2.5 MiB (non-1 MiB multiple)
+	const diskSize = DefaultFastChunkSize + (DefaultChunkSize / 2) // 4.5 MiB (non-4 MiB multiple)
 	const sectorSize = 512
 
 	t.Run("hdd_completed_single_flush_zero_reads", func(t *testing.T) {
@@ -976,6 +976,9 @@ func TestRunOverwrite_FastWipeWritesFullZeroPassFlushesOnceAndSkipsReadBack(t *t
 		}, nil)
 		if alloc.allocCalls != 1 || alloc.releaseCalls != 1 {
 			t.Fatalf("alloc/release calls = (%d, %d), want (1, 1)", alloc.allocCalls, alloc.releaseCalls)
+		}
+		if len(alloc.sizes) != 1 || alloc.sizes[0] != DefaultFastChunkSize {
+			t.Fatalf("allocated buffer sizes = %v, want [%d] (4 MiB fast chunk)", alloc.sizes, DefaultFastChunkSize)
 		}
 
 		if res.Outcome != OutcomeCompleted {
@@ -990,8 +993,8 @@ func TestRunOverwrite_FastWipeWritesFullZeroPassFlushesOnceAndSkipsReadBack(t *t
 		if disk.flushCalls != 1 {
 			t.Fatalf("Flush calls = %d, want 1 (single end-of-pass flush)", disk.flushCalls)
 		}
-		if len(disk.writeCalls) != 3 {
-			t.Fatalf("WriteAt chunk count = %d, want 3 (1 MiB, 1 MiB, 0.5 MiB)", len(disk.writeCalls))
+		if len(disk.writeCalls) != 2 {
+			t.Fatalf("WriteAt chunk count = %d, want 2 (4 MiB, 0.5 MiB)", len(disk.writeCalls))
 		}
 		for i, b := range disk.data {
 			if b != 0x00 {
@@ -1004,8 +1007,17 @@ func TestRunOverwrite_FastWipeWritesFullZeroPassFlushesOnceAndSkipsReadBack(t *t
 		if len(res.Passes) != 1 || res.Passes[0].BytesWritten != diskSize || res.Passes[0].BytesVerified != 0 {
 			t.Fatalf("unexpected pass stats: %+v", res.Passes)
 		}
-		if !strings.Contains(res.VerificationScope, "No read-back verification was performed") || !strings.Contains(res.VerificationScope, "LBA 0 to 5,119") {
+		if !strings.Contains(res.VerificationScope, "No read-back verification was performed") || !strings.Contains(res.VerificationScope, "LBA 0 to 9,215") {
 			t.Fatalf("unexpected VerificationScope: %q", res.VerificationScope)
+		}
+	})
+
+	t.Run("write_through_context_flag", func(t *testing.T) {
+		if WriteThroughDisabled(context.Background()) {
+			t.Fatalf("expected WriteThroughDisabled == false by default")
+		}
+		if !WriteThroughDisabled(WithWriteThroughDisabled(context.Background())) {
+			t.Fatalf("expected WriteThroughDisabled == true when wrapped")
 		}
 	})
 

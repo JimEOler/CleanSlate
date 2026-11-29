@@ -158,6 +158,13 @@ type windowsRawDisk struct {
 // FILE_FLAG_WRITE_THROUGH and verifies capacity and hardware identity directly
 // on the opened handle before returning.
 func OpenRawDiskWindows(devicePath string, expected discovery.StableIdentity) (RawDisk, error) {
+	return OpenRawDiskWindowsWithOptions(devicePath, expected, true)
+}
+
+// OpenRawDiskWindowsWithOptions opens a raw physical drive with FILE_FLAG_NO_BUFFERING
+// (and FILE_FLAG_WRITE_THROUGH when writeThrough is true) and verifies capacity and
+// hardware identity directly on the opened handle before returning.
+func OpenRawDiskWindowsWithOptions(devicePath string, expected discovery.StableIdentity, writeThrough bool) (RawDisk, error) {
 	trimmedPath := strings.TrimSpace(devicePath)
 	if trimmedPath == "" {
 		return nil, errors.New("device path must not be empty")
@@ -174,13 +181,18 @@ func OpenRawDiskWindows(devicePath string, expected discovery.StableIdentity) (R
 		return nil, fmt.Errorf("encode device path %q: %w", trimmedPath, err)
 	}
 
+	flags := uint32(windows.FILE_FLAG_NO_BUFFERING)
+	if writeThrough {
+		flags |= windows.FILE_FLAG_WRITE_THROUGH
+	}
+
 	handle, err := windows.CreateFile(
 		pathPtr,
 		windows.GENERIC_READ|windows.GENERIC_WRITE,
 		0,
 		nil,
 		windows.OPEN_EXISTING,
-		windows.FILE_FLAG_NO_BUFFERING|windows.FILE_FLAG_WRITE_THROUGH,
+		flags,
 		0,
 	)
 	if errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
@@ -190,7 +202,7 @@ func OpenRawDiskWindows(devicePath string, expected discovery.StableIdentity) (R
 			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
 			nil,
 			windows.OPEN_EXISTING,
-			windows.FILE_FLAG_NO_BUFFERING|windows.FILE_FLAG_WRITE_THROUGH,
+			flags,
 			0,
 		)
 	}
